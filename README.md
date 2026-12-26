@@ -14,7 +14,7 @@ for early testing.
 - automatic titles, search, favorites, Trash, restore, and permanent deletion;
 - list and card views with content previews and shared transitions into the editor;
 - privacy-aware Inline Image import into a durable Local Source Attachment Vault;
-- bundled Tiptap Rich Mode with native Source Mode fallback;
+- bundled Tiptap Rich Mode with native Source Mode fallback, including underline (`<u>`) and strikethrough;
 - phone and two-pane tablet/foldable layouts;
 - light and dark KGS visual themes with reduced, purposeful motion; and
 - no analytics, advertisements, runtime downloads, or proprietary services.

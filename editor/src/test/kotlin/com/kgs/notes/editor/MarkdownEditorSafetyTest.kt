@@ -104,6 +104,19 @@ class MarkdownEditorSafetyTest {
     }
 
     @Test
+    fun `underline and strikethrough wrap the Source Mode selection in portable markup`() {
+        for ((command, markdown, selection) in listOf(
+            Triple(MarkdownCommand.UNDERLINE, "Pack <u>coffee</u>", MarkdownSelection(8, 14)),
+            Triple(MarkdownCommand.STRIKETHROUGH, "Pack ~~coffee~~", MarkdownSelection(7, 13)),
+        )) {
+            val result = editor.applyCommand("Pack coffee", MarkdownSelection(5, 11), command)
+
+            assertEquals(markdown, result.markdown)
+            assertEquals(selection, result.selection)
+        }
+    }
+
+    @Test
     fun `list commands replace mutually exclusive list markers`() {
         val task = editor.applyCommand(
             markdown = "- Bring the blanket",

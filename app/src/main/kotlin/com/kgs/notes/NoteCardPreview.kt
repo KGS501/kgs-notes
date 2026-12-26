@@ -12,6 +12,7 @@ import com.kgs.notes.editor.EditorMode
 
 private val imagePattern = Regex("!\\[([^]]*)]\\([^)]*\\)")
 private val linkPattern = Regex("\\[([^]]+)]\\([^)]*\\)")
+private val underlinePattern = Regex("^<u>(.+?)</u>", RegexOption.IGNORE_CASE)
 private val headingPattern = Regex("^#{1,6}\\s+")
 private val quotePattern = Regex("^>\\s?")
 private val checkboxPattern = Regex("^[-*+] \\[([ xX])] ")
@@ -78,6 +79,14 @@ private fun AnnotatedString.Builder.appendMarkdownInline(markdown: String, linkC
                 appendMarkdownInline(link.groupValues[1], linkColor, imageLabel)
             }
             index += link.value.length
+            continue
+        }
+        val underline = underlinePattern.find(remaining)?.takeIf { it.range.first == 0 }
+        if (underline != null) {
+            withStyle(SpanStyle(textDecoration = TextDecoration.Underline)) {
+                appendMarkdownInline(underline.groupValues[1], linkColor, imageLabel)
+            }
+            index += underline.value.length
             continue
         }
         val delimiter = when {

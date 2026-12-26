@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasTestTag
@@ -1570,9 +1571,18 @@ class KgsNotesScreenTest {
         compose.onNodeWithContentDescription("Add Nextcloud Source").performClick()
         compose.onNodeWithTag("nextcloud-connection-dialog").assertIsDisplayed()
         compose.onNodeWithTag("nextcloud-address").performTextInput("cloud.example.com")
+        // The opening keyboard moves the sheet; tap only once the button has settled.
+        var bounds = androidx.compose.ui.geometry.Rect.Zero
+        var settledSince = 0L
+        compose.waitUntil(10_000) {
+            val now = android.os.SystemClock.uptimeMillis()
+            val current = compose.onNodeWithText("Continue in browser").fetchSemanticsNode().boundsInWindow
+            if (current != bounds) { bounds = current; settledSince = now }
+            now - settledSince >= 500
+        }
         compose.onNodeWithText("Continue in browser").performClick()
 
-        assertEquals("cloud.example.com", submittedServer)
+        compose.runOnIdle { assertEquals("cloud.example.com", submittedServer) }
     }
 
     @Test
@@ -2037,7 +2047,8 @@ class KgsNotesScreenTest {
             }
         }
 
-        compose.onNodeWithContentDescription("Add image").performClick()
+        // The toolbar scrolls sideways, so narrow phones may need a swipe to reach it.
+        compose.onNodeWithContentDescription("Add image").performScrollTo().performClick()
 
         compose.runOnIdle { assertTrue(requested) }
     }
@@ -2059,7 +2070,7 @@ class KgsNotesScreenTest {
                 compose.onAllNodesWithTag("note-editor").fetchSemanticsNodes().isNotEmpty()
             }
 
-            compose.onNodeWithContentDescription("Add image").performClick()
+            compose.onNodeWithContentDescription("Add image").performScrollTo().performClick()
 
             compose.onNodeWithText("Add an image").assertIsDisplayed()
             compose.onNode(hasText("Remove private metadata") and hasClickAction()).assertIsDisplayed()
@@ -2082,13 +2093,15 @@ class KgsNotesScreenTest {
         compose.waitUntil(15_000) {
             compose.onAllNodesWithTag("rich-editor-ready").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithContentDescription("Bold").performClick()
-        compose.waitUntil(8_000) {
-            runCatching {
-                compose.onNodeWithContentDescription("Bold").assertIsSelected()
-            }.isSuccess
+        for (format in listOf("Bold", "Underline", "Strikethrough")) {
+            compose.onNodeWithContentDescription(format).performClick()
+            compose.waitUntil(8_000) {
+                runCatching {
+                    compose.onNodeWithContentDescription(format).assertIsSelected()
+                }.isSuccess
+            }
+            compose.onNodeWithContentDescription(format).assertIsSelected()
         }
-        compose.onNodeWithContentDescription("Bold").assertIsSelected()
     }
 
     @Test

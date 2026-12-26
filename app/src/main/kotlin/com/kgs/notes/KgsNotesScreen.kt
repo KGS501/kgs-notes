@@ -180,7 +180,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
@@ -733,8 +735,11 @@ fun KgsNotesScreen(
     var selectedIds by remember { mutableStateOf(setOf<NoteId>()) }
     var selectedTitles by remember { mutableStateOf(mapOf<NoteId, String>()) }
     var returnMorphInterrupted by remember { mutableStateOf(false) }
+    // A list still gliding when a Note is opened must not cancel the morph that is about to start.
+    var openingRequested by remember { mutableStateOf(false) }
+    LaunchedEffect(state.selectedNote?.id) { openingRequested = false }
     val onLibraryScroll: () -> Unit = {
-        if (state.selectedNote == null) returnMorphInterrupted = true
+        if (state.selectedNote == null && !openingRequested) returnMorphInterrupted = true
     }
     val toggleSelection: (NoteId) -> Unit = { id ->
         keyboard?.hide()
@@ -842,6 +847,7 @@ fun KgsNotesScreen(
                         override val shouldKeepEnabledForOngoingAnimation: Boolean = false
                     }
                 }
+                val morphViewport = remember { NoteMorphViewport() }
                 AnimatedContent(
                     targetState = state.selectedNote,
                     contentKey = { it?.id },
@@ -857,15 +863,17 @@ fun KgsNotesScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) { note ->
                     val visibilityScope = this
-                    val noteMorph = NoteMorph(sharedScope, visibilityScope, morphConfig)
+                    val noteMorph = NoteMorph(sharedScope, visibilityScope, morphConfig, morphViewport)
                     if (note == null) {
                         val libraryActions = actions.copy(
                             onCreate = {
+                                openingRequested = true
                                 returnMorphInterrupted = false
                                 newNoteMorphActive = true
                                 actions.onCreate()
                             },
                             onSelect = { id ->
+                                openingRequested = true
                                 returnMorphInterrupted = false
                                 newNoteMorphActive = false
                                 actions.onSelect(id)
@@ -1094,6 +1102,7 @@ private fun LibraryPane(
         } else MaterialTheme.colorScheme.background,
         motion.defaultEffectsSpec(), label = "Library background",
     )
+    SideEffect { noteMorph?.viewport?.background = background }
     Scaffold(
         modifier = modifier.testTag("library-pane"),
         containerColor = background,
@@ -1193,7 +1202,28 @@ private data class NoteMorph(
     val scope: SharedTransitionScope,
     val visibility: AnimatedVisibilityScope,
     val config: SharedTransitionScope.SharedContentConfig,
+    val viewport: NoteMorphViewport,
 )
+
+/**
+ * Where the library clips its cards. Morphing Notes are drawn above the library, so a card resting
+ * partly behind the header has to meet that edge on its way instead of dropping behind it at the end.
+ */
+private class NoteMorphViewport {
+    var collection: LayoutCoordinates? = null
+    var background: Color = Color.Unspecified
+    private val cards = mutableMapOf<NoteId, LayoutCoordinates>()
+
+    fun place(id: NoteId, coordinates: LayoutCoordinates) { cards[id] = coordinates }
+    fun remove(id: NoteId) { cards.remove(id) }
+
+    /** Height of the resting card that lies above the visible collection. */
+    fun hiddenHeight(id: NoteId): Float {
+        val viewport = collection?.takeIf { it.isAttached } ?: return 0f
+        val card = cards[id]?.takeIf { it.isAttached } ?: return 0f
+        return (-viewport.localPositionOf(card, Offset.Zero).y).coerceIn(0f, card.size.height.toFloat())
+    }
+}
 
 @Composable
 @OptIn(ExperimentalSharedTransitionApi::class)
@@ -1203,16 +1233,57 @@ private fun Modifier.noteMorphBounds(
     element: String,
     ownCorner: androidx.compose.ui.unit.Dp = 0.dp,
     otherCorner: androidx.compose.ui.unit.Dp = 0.dp,
+    inLibrary: Boolean = false,
 ): Modifier {
     if (morph == null) return this
     val motion = LocalKgsMotion.current
-    val corner by morph.visibility.transition.animateDp(
+    val corner = morph.visibility.transition.animateDp(
         transitionSpec = { motion.defaultSpatialSpec() },
         label = "Note morph corner",
     ) { if (it == EnterExitState.Visible) ownCorner else otherCorner }
+    // 1 while the Note is a library card, 0 while it fills the editor.
+    val resting = morph.visibility.transition.animateFloat(
+        transitionSpec = { motion.defaultSpatialSpec() },
+        label = "Note morph library edge",
+    ) { if ((it == EnterExitState.Visible) == inLibrary) 1f else 0f }
+    val container = element == "container"
+    val overlayClip = remember(morph.viewport, id, container, corner, resting) {
+        object : SharedTransitionScope.OverlayClip {
+            private val path = androidx.compose.ui.graphics.Path()
+            private val visible = androidx.compose.ui.graphics.Path()
+            override fun getClipPath(
+                sharedContentState: SharedTransitionScope.SharedContentState,
+                bounds: Rect,
+                layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                density: androidx.compose.ui.unit.Density,
+            ): androidx.compose.ui.graphics.Path {
+                val radius = with(density) { corner.value.coerceAtLeast(0.dp).toPx() }
+                    .coerceAtMost(minOf(bounds.width, bounds.height).coerceAtLeast(0f) / 2f)
+                path.reset()
+                path.addRoundRect(androidx.compose.ui.geometry.RoundRect(bounds, androidx.compose.ui.geometry.CornerRadius(radius)))
+                if (container) {
+                    val hidden = morph.viewport.hiddenHeight(id) * resting.value.coerceIn(0f, 1f)
+                    if (hidden > 0f) {
+                        visible.reset()
+                        visible.addRect(Rect(bounds.left, bounds.top + hidden, bounds.right, maxOf(bounds.bottom, bounds.top + hidden)))
+                        path.op(path, visible, androidx.compose.ui.graphics.PathOperation.Intersect)
+                    }
+                } else {
+                    // The Title sits on its own layer and shares the container's visible area.
+                    sharedContentState.parentSharedContentState?.clipPathInOverlay?.let {
+                        path.op(path, it, androidx.compose.ui.graphics.PathOperation.Intersect)
+                    }
+                }
+                return path
+            }
+        }
+    }
+    if (container && inLibrary) DisposableEffect(morph.viewport, id) { onDispose { morph.viewport.remove(id) } }
+    val placement = if (container && inLibrary) Modifier.onPlaced { morph.viewport.place(id, it) } else Modifier
     return with(morph.scope) {
-        this@noteMorphBounds.sharedBounds(
-            sharedContentState = rememberSharedContentState("note-${id.value}-$element", morph.config),
+        val content = rememberSharedContentState("note-${id.value}-$element", morph.config)
+        this@noteMorphBounds.then(placement).sharedBounds(
+            sharedContentState = content,
             animatedVisibilityScope = morph.visibility,
             boundsTransform = BoundsTransform { _, _ -> motion.defaultSpatialSpec() },
             // The shape changes size; text layers only move and crossfade.
@@ -1220,14 +1291,27 @@ private fun Modifier.noteMorphBounds(
             resizeMode = if (element == "container") SharedTransitionScope.ResizeMode.RemeasureToBounds
                 else SharedTransitionScope.ResizeMode.scaleToBounds(ContentScale.None, Alignment.TopStart),
             placeholderSize = SharedTransitionScope.PlaceholderSize.ContentSize,
-            clipInOverlayDuringTransition = OverlayClip(RoundedCornerShape(corner.coerceAtLeast(0.dp))),
+            clipInOverlayDuringTransition = overlayClip,
             enter = fadeIn(motion.defaultEffectsSpec()),
             exit = fadeOut(motion.fastEffectsSpec()),
             // Preview text must stay below the opaque footer backings in its
             // container layer throughout the morph, just as it does at rest.
             renderInOverlayDuringTransition = element != "body",
-            zIndexInOverlay = if (element == "container") 1f else 3f,
-        )
+            zIndexInOverlay = if (container) 1f else 3f,
+        ).then(if (!container || !inLibrary) Modifier else Modifier.drawWithContent {
+            drawContent()
+            // The resting collection fades its top edge; the overlay fades in the same way until it hands over.
+            val hidden = if (isTransitionActive && content.isMatchFound) morph.viewport.hiddenHeight(id) else 0f
+            val background = morph.viewport.background
+            if (hidden > 0f && background != Color.Unspecified) {
+                val progress = resting.value.coerceIn(0f, 1f)
+                val top = hidden * progress
+                drawRect(
+                    Brush.verticalGradient(listOf(background, background.copy(alpha = 0f)), startY = top, endY = top + LibraryTopFade.toPx()),
+                    topLeft = Offset(0f, top), size = Size(size.width, LibraryTopFade.toPx()), alpha = progress,
+                )
+            }
+        })
     }
 }
 
@@ -1738,7 +1822,7 @@ private fun LibraryCollection(
                         previewModes = shown.state.previewModes,
                         scrollOffset = shown.scrollOffset,
                         bottomPadding = 92.dp + navigationBottom,
-                        modifier = Modifier.noteViewportTopFade(),
+                        modifier = Modifier.onPlaced { if (shownPage == page) noteMorph?.viewport?.collection = it }.noteViewportTopFade(),
                         groupByDate = shown.state.groupByDate && destination == LibraryDestination.NOTES,
                         alphabetical = shown.state.sort == LibrarySort.ALPHABETICAL,
                         ascending = shown.state.ascending,
@@ -2668,7 +2752,7 @@ private fun NoteCard(
         showIndication = false,
         modifier = modifier
             .fillMaxWidth()
-            .noteMorphBounds(noteMorph, note.id, "container", corner, 0.dp)
+            .noteMorphBounds(noteMorph, note.id, "container", corner, 0.dp, inLibrary = true)
             .border(2.dp, borderColor, RoundedCornerShape(surfaceCorner))
             .testTag("note-card-${note.id.value}")
             .semantics { contentDescription = if (highlighted) strings.getString(UiR.ui_selected_note) else strings.getString(UiR.ui_note) },
@@ -2800,6 +2884,8 @@ private fun Modifier.notePreviewBottomFade(height: androidx.compose.ui.unit.Dp):
         }
     }
 
+private val LibraryTopFade = 12.dp
+
 private fun Modifier.noteViewportTopFade(): Modifier = this
     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .drawWithContent {
@@ -2808,7 +2894,7 @@ private fun Modifier.noteViewportTopFade(): Modifier = this
             brush = Brush.verticalGradient(
                 colors = listOf(Color.Transparent, Color.White),
                 startY = 0f,
-                endY = 12.dp.toPx(),
+                endY = LibraryTopFade.toPx(),
             ),
             blendMode = BlendMode.DstIn,
         )

@@ -1619,6 +1619,7 @@ class ConnectedNotesEngine private constructor(
                 .replace(Regex("^\\[[ xX]]\\s+"), "")
                 .replace(Regex("!\\[([^]]*)]\\([^)]*\\)"), "$1")
                 .replace(Regex("\\[([^]]+)]\\([^)]*\\)"), "$1")
+                .replace(UnderlineTag, "")
                 .replace(Regex("[*_~`]+"), "")
                 .trim()
             return normalizeTitle(clean.ifBlank { DEFAULT_TITLE })
@@ -1791,6 +1792,7 @@ private data class WorkingCopy(
             .dropWhile(String::isBlank)
             .drop(1)
             .firstOrNull(String::isNotBlank)
+            ?.replace(UnderlineTag, "")
             ?.replace(Regex("[*_~`#>\\[\\]]"), "")
             ?.trim()
             .orEmpty(),
