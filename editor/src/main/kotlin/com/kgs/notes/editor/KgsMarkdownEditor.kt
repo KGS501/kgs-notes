@@ -1119,12 +1119,13 @@ private fun EditorToolbar(
                             }
                         }
                         }
-                        ToolbarIconButton(ToolbarGlyphType.QUOTE, strings.getString(UiR.ui_quote), MarkdownCommand.BLOCKQUOTE in activeCommands) { onCommand(MarkdownCommand.BLOCKQUOTE) }
-                        ToolbarIconButton(ToolbarGlyphType.CODE, strings.getString(UiR.ui_code_block), MarkdownCommand.CODE_BLOCK in activeCommands) { onCommand(MarkdownCommand.CODE_BLOCK) }
-                        ToolbarIconButton(ToolbarGlyphType.TABLE, strings.getString(UiR.ui_insert_table), MarkdownCommand.TABLE in activeCommands) { onCommand(MarkdownCommand.TABLE) }
+                        // Kept ahead of the block tools so it fits on a phone without scrolling.
                         if (canAddImage) {
                             ToolbarIconButton(ToolbarGlyphType.IMAGE, strings.getString(UiR.ui_add_image)) { onAddImage() }
                         }
+                        ToolbarIconButton(ToolbarGlyphType.QUOTE, strings.getString(UiR.ui_quote), MarkdownCommand.BLOCKQUOTE in activeCommands) { onCommand(MarkdownCommand.BLOCKQUOTE) }
+                        ToolbarIconButton(ToolbarGlyphType.CODE, strings.getString(UiR.ui_code_block), MarkdownCommand.CODE_BLOCK in activeCommands) { onCommand(MarkdownCommand.CODE_BLOCK) }
+                        ToolbarIconButton(ToolbarGlyphType.TABLE, strings.getString(UiR.ui_insert_table), MarkdownCommand.TABLE in activeCommands) { onCommand(MarkdownCommand.TABLE) }
                     }
                 }
                 Spacer(Modifier.width(4.dp))

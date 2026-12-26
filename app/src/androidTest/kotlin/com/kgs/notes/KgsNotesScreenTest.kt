@@ -2037,7 +2037,12 @@ class KgsNotesScreenTest {
             }
         }
 
-        compose.onNodeWithContentDescription("Add image").performClick()
+        // A sliver at the toolbar's edge is clickable for a test but not for a thumb.
+        val image = compose.onNodeWithContentDescription("Add image")
+        val node = image.fetchSemanticsNode()
+        assertEquals("Add image must be fully visible without scrolling",
+            node.size.width.toFloat(), node.boundsInRoot.width, 1f)
+        image.performClick()
 
         compose.runOnIdle { assertTrue(requested) }
     }
