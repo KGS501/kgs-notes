@@ -11,8 +11,8 @@ android {
         applicationId = "com.kgs501.kgsnotes"
         minSdk = 26
         targetSdk = 37
-        versionCode = 39
-        versionName = "V.0.0.39"
+        versionCode = 40
+        versionName = "V.0.0.40"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

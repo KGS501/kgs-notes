@@ -18,7 +18,6 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
-import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -40,11 +39,19 @@ class NextcloudProtocolTest {
         val clientTrust = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
         val server = MockWebServer().apply { useHttps(serverTrust.sslSocketFactory(), false); start() }
         try {
-            val client = OkHttpClient.Builder().sslSocketFactory(clientTrust.sslSocketFactory(), clientTrust.trustManager).build()
+            val client = nextcloudHttpClient().newBuilder().sslSocketFactory(clientTrust.sslSocketFactory(), clientTrust.trustManager).build()
             block(server, HttpNextcloudNotesApi(NextcloudCredentials(server.url("/").toString(), "test-user", "test-password"), client))
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `a listing the server needs more than ten seconds to prepare still arrives`() = withServer { server, api ->
+        server.enqueue(MockResponse().setBody("""[{"id":1,"etag":"e1","title":"Slow","content":"Text","modified":1787558400}]""")
+            .setHeadersDelay(11, TimeUnit.SECONDS))
+
+        assertEquals(listOf("Slow"), api.notes().map { it.title })
     }
 
     @Test

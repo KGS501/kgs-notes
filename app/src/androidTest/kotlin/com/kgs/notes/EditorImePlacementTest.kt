@@ -1,6 +1,5 @@
 package com.kgs.notes
 
-import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.assertIsFocused
@@ -31,9 +30,8 @@ class EditorImePlacementTest {
     val compose = createAndroidComposeRule<MainActivity>()
 
     @Test
-    fun toolbarStaysAboveImeWhenTheWindowDoesNotResize() {
+    fun toolbarStaysAboveTheIme() {
         compose.activityRule.scenario.onActivity { activity ->
-            activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
             activity.setContent {
                 KgsNotesTheme {
                     KgsNotesScreen(

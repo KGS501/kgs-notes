@@ -50,7 +50,7 @@ interface NextcloudLoginFlow {
 fun canonicalNextcloudServerAddress(value: String): String = canonicalServerUrl(value).toString()
 
 class HttpNextcloudLoginFlow(
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient = nextcloudHttpClient(),
 ) : NextcloudLoginFlow {
     override suspend fun begin(serverUrl: String): NextcloudLoginChallenge = withContext(Dispatchers.IO) {
         val canonicalServer = canonicalServerUrl(serverUrl)

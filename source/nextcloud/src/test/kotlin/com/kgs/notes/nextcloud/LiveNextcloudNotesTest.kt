@@ -369,7 +369,7 @@ class LiveNextcloudNotesTest {
         val certificate = Files.newInputStream(Paths.get(requireNotNull(System.getenv("KGS_TEST_NEXTCLOUD_CA_FILE"))))
             .use { CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate }
         val trust = HandshakeCertificates.Builder().addTrustedCertificate(certificate).build()
-        val http = OkHttpClient.Builder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
+        val http = nextcloudHttpClient().newBuilder().sslSocketFactory(trust.sslSocketFactory(), trust.trustManager).build()
         val server = Server(NextcloudCredentials(base, user, password), http)
         val original = server.api.notes().map { it.id }.toSet()
         try {

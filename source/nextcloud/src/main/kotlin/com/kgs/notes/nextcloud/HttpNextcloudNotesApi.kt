@@ -28,7 +28,7 @@ class NextcloudApiException(
 
 class HttpNextcloudNotesApi(
     credentials: NextcloudCredentials,
-    private val client: OkHttpClient = OkHttpClient(),
+    private val client: OkHttpClient = nextcloudHttpClient(),
 ) : NextcloudNotesApi {
     private val serverUrl: HttpUrl = canonicalNextcloudServerAddress(credentials.serverUrl).toHttpUrlOrNull()
         ?: throw NextcloudConnectionException(NextcloudConnectionFailure.INVALID_SERVER_URL)
