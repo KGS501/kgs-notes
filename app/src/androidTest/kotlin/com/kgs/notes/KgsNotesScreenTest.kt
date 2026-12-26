@@ -1571,9 +1571,18 @@ class KgsNotesScreenTest {
         compose.onNodeWithContentDescription("Add Nextcloud Source").performClick()
         compose.onNodeWithTag("nextcloud-connection-dialog").assertIsDisplayed()
         compose.onNodeWithTag("nextcloud-address").performTextInput("cloud.example.com")
+        // The opening keyboard moves the sheet; tap only once the button has settled.
+        var bounds = androidx.compose.ui.geometry.Rect.Zero
+        var settledSince = 0L
+        compose.waitUntil(10_000) {
+            val now = android.os.SystemClock.uptimeMillis()
+            val current = compose.onNodeWithText("Continue in browser").fetchSemanticsNode().boundsInWindow
+            if (current != bounds) { bounds = current; settledSince = now }
+            now - settledSince >= 500
+        }
         compose.onNodeWithText("Continue in browser").performClick()
 
-        assertEquals("cloud.example.com", submittedServer)
+        compose.runOnIdle { assertEquals("cloud.example.com", submittedServer) }
     }
 
     @Test

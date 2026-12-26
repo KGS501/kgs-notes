@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performSemanticsAction
@@ -124,7 +125,7 @@ class ExternalFileFlowTest {
         compose.waitUntil(5_000) { fixture.viewModel.state.value.externalFile?.error != null }
         assertEquals("Changed elsewhere", fixture.provider.file.readText())
         compose.onNodeWithContentDescription("Close file").performClick()
-        compose.onNodeWithText("Keep your changes").assertExists()
+        awaitText("Keep your changes")
         compose.onNodeWithText("Save to KGS Notes").performClick()
         compose.onNodeWithTag("single-choice-Local Source").performClick()
         compose.waitUntil(5_000) { fixture.viewModel.state.value.externalFile == null && fixture.viewModel.state.value.selectedNote != null }
@@ -183,6 +184,11 @@ class ExternalFileFlowTest {
         assertEquals(0, fixture.provider.writes.get())
     }
 
+    /** Closing checks and saves the file in the background, which Compose does not count as busy. */
+    private fun awaitText(text: String) = compose.waitUntil(5_000) {
+        compose.onAllNodesWithText(text, useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty()
+    }
+
     @Test
     fun failedProviderSaveKeepsPreviewOpenUntilExplicitDiscard() {
         val fixture = openFile("Original".toByteArray())
@@ -190,9 +196,11 @@ class ExternalFileFlowTest {
         compose.onNodeWithTag("source-editor").performClick().performTextReplacement("Unsaved edits")
         compose.waitUntil(5_000) { fixture.viewModel.state.value.externalFile?.error != null }
         compose.onNodeWithContentDescription("Close file").performClick()
+        awaitText("Keep editing")
         compose.onNodeWithText("Keep editing").performClick()
         compose.onNodeWithTag("source-editor").assertTextContains("Unsaved edits")
         compose.onNodeWithContentDescription("Close file").performClick()
+        awaitText("Discard edits")
         compose.onNodeWithText("Discard edits").performClick()
         compose.waitUntil(5_000) { fixture.viewModel.state.value.externalFile == null }
         assertTrue(fixture.engine.library.value.active.isEmpty())
@@ -212,7 +220,7 @@ class ExternalFileFlowTest {
         compose.waitForIdle()
         assertEquals(true, fixture.viewModel.state.value.externalFile!!.dirty)
         compose.onNodeWithContentDescription("Close file").performClick()
-        compose.onNodeWithText("Keep editing", useUnmergedTree = true).assertExists()
+        awaitText("Keep editing")
         compose.onNodeWithText("Keep editing", useUnmergedTree = true).performClick()
         assertEquals(key, fixture.viewModel.state.value.externalFile!!.sessionKey)
         // Reopening the same document keeps the full text instead of adopting the empty provider copy.
