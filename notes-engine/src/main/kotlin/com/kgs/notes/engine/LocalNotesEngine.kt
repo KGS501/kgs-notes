@@ -789,6 +789,7 @@ class LocalNotesEngine private constructor(
             val withoutInlineMarkup = withoutBlockMarkup
                 .replace(Regex("!\\[([^]]*)]\\([^)]*\\)"), "$1")
                 .replace(Regex("\\[([^]]+)]\\([^)]*\\)"), "$1")
+                .replace(UnderlineTag, "")
                 .replace(Regex("[*_~`]+"), "")
                 .trim()
             return normalizeTitle(withoutInlineMarkup.ifBlank { DEFAULT_TITLE })
@@ -995,6 +996,7 @@ private data class StoredNote(
             .dropWhile(String::isBlank)
             .drop(1)
             .firstOrNull(String::isNotBlank)
+            ?.replace(UnderlineTag, "")
             ?.replace(Regex("[*_~`#>\\[\\]]"), "")
             ?.trim()
             .orEmpty(),

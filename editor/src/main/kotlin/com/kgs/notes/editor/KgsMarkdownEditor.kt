@@ -1064,6 +1064,8 @@ private fun EditorToolbar(
                     ) {
                         ToolbarIconButton(ToolbarGlyphType.BOLD, strings.getString(UiR.ui_bold), MarkdownCommand.BOLD in activeCommands) { onCommand(MarkdownCommand.BOLD) }
                         ToolbarIconButton(ToolbarGlyphType.ITALIC, strings.getString(UiR.ui_italic), MarkdownCommand.ITALIC in activeCommands) { onCommand(MarkdownCommand.ITALIC) }
+                        ToolbarIconButton(ToolbarGlyphType.UNDERLINE, strings.getString(UiR.ui_underline), MarkdownCommand.UNDERLINE in activeCommands) { onCommand(MarkdownCommand.UNDERLINE) }
+                        ToolbarIconButton(ToolbarGlyphType.STRIKETHROUGH, strings.getString(UiR.ui_strikethrough), MarkdownCommand.STRIKETHROUGH in activeCommands) { onCommand(MarkdownCommand.STRIKETHROUGH) }
                         ToolbarIconButton(ToolbarGlyphType.HEADING, strings.getString(UiR.ui_heading_level_2), MarkdownCommand.HEADING_2 in activeCommands) { onCommand(MarkdownCommand.HEADING_2) }
                         Box {
                         val activeList = listOf(
@@ -1195,7 +1197,7 @@ private fun ToolbarButton(
 }
 
 private enum class ToolbarGlyphType {
-    RICH, SOURCE, BOLD, ITALIC, HEADING, LIST, CHECKLIST, NUMBERED_LIST, QUOTE, CODE, TABLE, IMAGE, UNDO, REDO,
+    RICH, SOURCE, BOLD, ITALIC, UNDERLINE, STRIKETHROUGH, HEADING, LIST, CHECKLIST, NUMBERED_LIST, QUOTE, CODE, TABLE, IMAGE, UNDO, REDO,
 }
 
 @Composable
@@ -1246,6 +1248,8 @@ private fun ToolbarGlyph(type: ToolbarGlyphType, color: Color) {
         ToolbarGlyphType.SOURCE -> R.drawable.ic_toolbar_source
         ToolbarGlyphType.BOLD -> R.drawable.ic_toolbar_bold
         ToolbarGlyphType.ITALIC -> R.drawable.ic_toolbar_italic
+        ToolbarGlyphType.UNDERLINE -> R.drawable.ic_toolbar_underline
+        ToolbarGlyphType.STRIKETHROUGH -> R.drawable.ic_toolbar_strikethrough
         ToolbarGlyphType.HEADING -> R.drawable.ic_toolbar_heading
         ToolbarGlyphType.LIST -> R.drawable.ic_toolbar_bulleted_list
         ToolbarGlyphType.CHECKLIST -> R.drawable.ic_toolbar_checklist
@@ -1321,6 +1325,8 @@ private fun WebView.setReadOnly(readOnly: Boolean, force: Boolean = false, onApp
 private fun markdownCommandForBridgeName(name: String): MarkdownCommand? = when (name) {
     "bold" -> MarkdownCommand.BOLD
     "italic" -> MarkdownCommand.ITALIC
+    "underline" -> MarkdownCommand.UNDERLINE
+    "strikethrough" -> MarkdownCommand.STRIKETHROUGH
     "heading" -> MarkdownCommand.HEADING_2
     "bullet" -> MarkdownCommand.BULLET_LIST
     "numbered" -> MarkdownCommand.NUMBERED_LIST
@@ -1337,6 +1343,8 @@ private fun WebView.runCommand(
     val name = when (command) {
         MarkdownCommand.BOLD -> "bold"
         MarkdownCommand.ITALIC -> "italic"
+        MarkdownCommand.UNDERLINE -> "underline"
+        MarkdownCommand.STRIKETHROUGH -> "strikethrough"
         MarkdownCommand.HEADING_2 -> "heading"
         MarkdownCommand.BULLET_LIST -> "bullet"
         MarkdownCommand.NUMBERED_LIST -> "numbered"

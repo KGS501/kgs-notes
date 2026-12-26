@@ -192,6 +192,16 @@ class LocalNotesEngineTest {
     }
 
     @Test
+    fun `an underlined first line gives the Note a title without its tags`() = runBlocking {
+        val engine = LocalNotesEngine.open(root)
+        val noteId = engine.createDraft()
+        engine.updateContent(noteId, "<u>Packing **list**</u>\n\nMaps")
+
+        assertEquals("Packing list", engine.note(noteId)?.title)
+        assertEquals("<u>Packing **list**</u>\n\nMaps", engine.note(noteId)?.markdown)
+    }
+
+    @Test
     fun `Local Source notes expose their Source and local-only synchronization state`() = runBlocking {
         val createdAt = Instant.parse("2026-08-22T08:00:00Z")
         val engine = LocalNotesEngine.open(

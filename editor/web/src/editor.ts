@@ -298,6 +298,8 @@ function activeFormatting(currentEditor: Editor = editor) {
   return [
     { command: 'bold', active: currentEditor.isActive('bold') },
     { command: 'italic', active: currentEditor.isActive('italic') },
+    { command: 'underline', active: currentEditor.isActive('underline') },
+    { command: 'strikethrough', active: currentEditor.isActive('strike') },
     { command: 'heading', active: currentEditor.isActive('heading', { level: 2 }) },
     { command: 'bullet', active: currentEditor.isActive('bulletList') },
     { command: 'numbered', active: currentEditor.isActive('orderedList') },
@@ -361,6 +363,8 @@ function execute(command: string) {
   switch (command) {
     case 'bold': chain.toggleBold().run(); break
     case 'italic': chain.toggleItalic().run(); break
+    case 'underline': chain.toggleUnderline().run(); break
+    case 'strikethrough': chain.toggleStrike().run(); break
     case 'heading': chain.toggleHeading({ level: 2 }).run(); break
     case 'bullet': chain.toggleBulletList().run(); break
     case 'numbered': chain.toggleOrderedList().run(); break

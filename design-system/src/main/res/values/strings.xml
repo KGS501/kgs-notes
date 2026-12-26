@@ -410,4 +410,6 @@
     <string name="ui_value_stored_records_couldn_t_be_read">"Stored records that couldn\'t be read: %1$d"</string>
     <string name="ui_works_offline_server_notes_stay_unchanged">"Works offline; Notes on the server stay unchanged"</string>
     <string name="ui_your_latest_changes_couldn_t_be_saved_they_are_kept_on_screen">"Your latest changes couldn\'t be saved. They are kept on screen; retry, copy them, or discard them."</string>
+    <string name="ui_underline">"Underline"</string>
+    <string name="ui_strikethrough">"Strikethrough"</string>
 </resources>

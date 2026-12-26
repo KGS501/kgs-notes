@@ -410,4 +410,6 @@
     <string name="ui_value_stored_records_couldn_t_be_read">"Nicht lesbare gespeicherte Einträge: %1$d"</string>
     <string name="ui_works_offline_server_notes_stay_unchanged">"Funktioniert offline; Notizen auf dem Server bleiben unverändert"</string>
     <string name="ui_your_latest_changes_couldn_t_be_saved_they_are_kept_on_screen">"Deine letzten Änderungen konnten nicht gespeichert werden. Sie bleiben hier sichtbar; versuche es erneut, kopiere oder verwirf sie."</string>
+    <string name="ui_underline">"Unterstrichen"</string>
+    <string name="ui_strikethrough">"Durchgestrichen"</string>
 </resources>

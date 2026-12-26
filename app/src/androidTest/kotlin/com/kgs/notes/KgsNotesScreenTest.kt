@@ -2082,13 +2082,15 @@ class KgsNotesScreenTest {
         compose.waitUntil(15_000) {
             compose.onAllNodesWithTag("rich-editor-ready").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithContentDescription("Bold").performClick()
-        compose.waitUntil(8_000) {
-            runCatching {
-                compose.onNodeWithContentDescription("Bold").assertIsSelected()
-            }.isSuccess
+        for (format in listOf("Bold", "Underline", "Strikethrough")) {
+            compose.onNodeWithContentDescription(format).performClick()
+            compose.waitUntil(8_000) {
+                runCatching {
+                    compose.onNodeWithContentDescription(format).assertIsSelected()
+                }.isSuccess
+            }
+            compose.onNodeWithContentDescription(format).assertIsSelected()
         }
-        compose.onNodeWithContentDescription("Bold").assertIsSelected()
     }
 
     @Test

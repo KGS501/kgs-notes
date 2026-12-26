@@ -9,6 +9,8 @@ sealed interface EditorSafety {
 enum class MarkdownCommand {
     BOLD,
     ITALIC,
+    UNDERLINE,
+    STRIKETHROUGH,
     HEADING_2,
     BULLET_LIST,
     NUMBERED_LIST,
@@ -73,6 +75,9 @@ class DefaultMarkdownEditor : MarkdownEditor {
         return when (command) {
             MarkdownCommand.BOLD -> markdown.wrap(normalized, "**", "**")
             MarkdownCommand.ITALIC -> markdown.wrap(normalized, "_", "_")
+            // Markdown has no underline of its own; plain <u> tags are its portable form.
+            MarkdownCommand.UNDERLINE -> markdown.wrap(normalized, "<u>", "</u>")
+            MarkdownCommand.STRIKETHROUGH -> markdown.wrap(normalized, "~~", "~~")
             MarkdownCommand.HEADING_2 -> markdown.replaceLineMarker(normalized, "## ")
             MarkdownCommand.BULLET_LIST -> markdown.replaceLineMarker(normalized, "- ")
             MarkdownCommand.NUMBERED_LIST -> markdown.replaceLineMarker(normalized, "1. ")
