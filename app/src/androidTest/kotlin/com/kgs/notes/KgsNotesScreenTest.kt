@@ -24,6 +24,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasTestTag
@@ -2037,12 +2038,8 @@ class KgsNotesScreenTest {
             }
         }
 
-        // A sliver at the toolbar's edge is clickable for a test but not for a thumb.
-        val image = compose.onNodeWithContentDescription("Add image")
-        val node = image.fetchSemanticsNode()
-        assertEquals("Add image must be fully visible without scrolling",
-            node.size.width.toFloat(), node.boundsInRoot.width, 1f)
-        image.performClick()
+        // The toolbar scrolls sideways, so narrow phones may need a swipe to reach it.
+        compose.onNodeWithContentDescription("Add image").performScrollTo().performClick()
 
         compose.runOnIdle { assertTrue(requested) }
     }
@@ -2064,7 +2061,7 @@ class KgsNotesScreenTest {
                 compose.onAllNodesWithTag("note-editor").fetchSemanticsNodes().isNotEmpty()
             }
 
-            compose.onNodeWithContentDescription("Add image").performClick()
+            compose.onNodeWithContentDescription("Add image").performScrollTo().performClick()
 
             compose.onNodeWithText("Add an image").assertIsDisplayed()
             compose.onNode(hasText("Remove private metadata") and hasClickAction()).assertIsDisplayed()

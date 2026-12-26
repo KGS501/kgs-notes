@@ -1119,7 +1119,6 @@ private fun EditorToolbar(
                             }
                         }
                         }
-                        // Kept ahead of the block tools so it fits on a phone without scrolling.
                         if (canAddImage) {
                             ToolbarIconButton(ToolbarGlyphType.IMAGE, strings.getString(UiR.ui_add_image)) { onAddImage() }
                         }
