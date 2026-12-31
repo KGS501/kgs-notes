@@ -20,7 +20,7 @@ internal object EditorWebPolicy {
     const val EDITOR_URL = "$ASSET_ORIGIN$EDITOR_PATH"
 
     /** Must equal the bundled index.html meta policy; frame-ancestors is header-only. */
-    const val EDITOR_DOCUMENT_CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self'; " +
+    const val EDITOR_DOCUMENT_CSP = "default-src 'self'; img-src 'self'; style-src 'self'; " +
         "style-src-attr 'none'; script-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; " +
         "base-uri 'none'; form-action 'none'"
 
@@ -40,11 +40,16 @@ internal object EditorWebPolicy {
         "webp" to "image/webp",
     )
 
+    private const val EDITOR_ASSET_PREFIX = "/assets/kgs-editor/"
+    private const val EDITOR_HASHED_ASSET_PREFIX = "/assets/kgs-editor/assets/"
     private const val ATTACHMENT_DIRECTORY = ".kgs-notes-attachments"
-    private val ATTACHMENT_ID = Regex("[a-f0-9-]{36}")
+    private val ATTACHMENT_ID = Regex("^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+    private const val MAX_BRIDGE_LINK_LENGTH = 4096
+    private val BRIDGE_LINK_CONTROL = Regex("[\\u0000-\\u001f\\u007f]")
+    private val URI_SCHEME = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*):")
     const val SNIFF_LENGTH = 1024
 
-    data class AttachmentRequest(val id: String, val declaredType: String)
+    data class AttachmentRequest(val noteId: String, val id: String, val declaredType: String)
 
     private fun parse(url: String): URI? = runCatching { URI(url) }.getOrNull()
 
@@ -70,21 +75,79 @@ internal object EditorWebPolicy {
         return url
     }
 
+    /**
+     * A raw link href reported across the WebView bridge: allows relative note
+     * links (no scheme) and safe external schemes, rejecting control chars,
+     * oversized targets, protocol-relative URLs, and dangerous schemes.
+     */
+    fun allowedBridgeLink(href: String?): String? {
+        val trimmed = href?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.length > MAX_BRIDGE_LINK_LENGTH) return null
+        if (BRIDGE_LINK_CONTROL.containsMatchIn(trimmed)) return null
+        if (trimmed.startsWith("//") || trimmed.startsWith("\\\\")) return null
+        val schemeMatch = URI_SCHEME.find(trimmed)
+        if (schemeMatch != null) {
+            val scheme = schemeMatch.groupValues[1].lowercase()
+            if (scheme !in EXTERNAL_LINK_SCHEMES) return null
+            if ((scheme == "http" || scheme == "https") && parse(trimmed)?.rawAuthority == ASSET_HOST) return null
+        }
+        return trimmed
+    }
+
     /** A main-frame request is permitted only for the editor document itself. */
     fun allowsMainFrameRequest(url: String?): Boolean = isEditorDocument(url)
 
+    /** Only bundled editor assets under `/assets/kgs-editor/` (excluding `.map`) may be served. */
+    fun allowsSubresourceAsset(url: String?): Boolean {
+        val uri = parse(url ?: return false) ?: return false
+        if (uri.scheme != "https" || uri.rawAuthority != ASSET_HOST ||
+            uri.rawUserInfo != null || uri.rawQuery != null
+        ) {
+            return false
+        }
+        val rawPath = uri.rawPath ?: return false
+        if (!rawPath.startsWith(EDITOR_ASSET_PREFIX) || rawPath.contains("..")) return false
+        val segments = rawPath.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." || it.contains('%') }) return false
+        if (rawPath.endsWith(".map", ignoreCase = true)) return false
+        return true
+    }
+
+    fun subresourceAssetHeaders(url: String): Map<String, String> {
+        val path = parse(url)?.rawPath.orEmpty()
+        val immutable = path.startsWith(EDITOR_HASHED_ASSET_PREFIX) &&
+            (path.endsWith(".js", ignoreCase = true) || path.endsWith(".css", ignoreCase = true))
+        return mapOf(
+            "X-Content-Type-Options" to "nosniff",
+            "Cross-Origin-Resource-Policy" to "same-origin",
+            "Cache-Control" to if (immutable) "public, max-age=31536000, immutable" else "no-store",
+        )
+    }
+
     fun attachmentRequest(url: String?): AttachmentRequest? {
         val uri = parse(url ?: return null) ?: return null
-        if (uri.scheme != "https" || uri.rawAuthority != ASSET_HOST) return null
-        val segments = (uri.rawPath ?: return null).split('/').filter { it.isNotEmpty() }
+        if (uri.scheme != "https" || uri.rawAuthority != ASSET_HOST ||
+            uri.rawUserInfo != null || uri.rawQuery != null
+        ) {
+            return null
+        }
+        val rawPath = uri.rawPath ?: return null
+        val segments = rawPath.split('/').filter { it.isNotEmpty() }
+        if (segments.any { it == "." || it == ".." || it.equals("%2e", true) || it.equals("%2e%2e", true) }) {
+            return null
+        }
         val vaultIndex = segments.indexOf(ATTACHMENT_DIRECTORY)
-        if (vaultIndex < 0 || vaultIndex + 2 >= segments.size) return null
+        if (vaultIndex < 0 || vaultIndex + 2 != segments.lastIndex) return null
+        val noteId = segments[vaultIndex + 1]
+        if (noteId.isEmpty() || noteId.contains('%')) return null
         val storageName = segments[vaultIndex + 2]
-        val id = storageName.substringBefore('.')
-        if (!id.matches(ATTACHMENT_ID)) return null
-        val extension = storageName.substringAfterLast('.', "").lowercase()
+        val dotIndex = storageName.indexOf('.')
+        if (dotIndex <= 0 || dotIndex != storageName.lastIndexOf('.')) return null
+        val id = storageName.substring(0, dotIndex)
+        if (!ATTACHMENT_ID.matches(id)) return null
+        val extension = storageName.substring(dotIndex + 1).lowercase()
         val declaredType = IMAGE_TYPES[extension] ?: return null
-        return AttachmentRequest(id, declaredType)
+        return AttachmentRequest(noteId, id, declaredType)
     }
 
     /** The image type proven by the file's own leading bytes, or null for anything else. */
@@ -114,7 +177,7 @@ internal object EditorWebPolicy {
     }
 
     private fun isSvg(head: ByteArray, length: Int): Boolean {
-        var text = String(head, 0, length, Charsets.UTF_8).removePrefix("﻿").trimStart()
+        var text = String(head, 0, length, Charsets.UTF_8).removePrefix("\uFEFF").trimStart()
         // Skip an XML declaration, comments and a doctype before the root element.
         while (true) {
             text = when {

@@ -1,14 +1,25 @@
 import { Editor } from '@tiptap/core'
 import Image from '@tiptap/extension-image'
 import { TableKit } from '@tiptap/extension-table'
-import TaskItem from '@tiptap/extension-task-item'
 import TaskList from '@tiptap/extension-task-list'
 import { Markdown } from '@tiptap/markdown'
 import StarterKit from '@tiptap/starter-kit'
 import { MarkdownAlert } from './markdown-alert'
 import { viewportBridge, type EditorViewport } from './editor-viewport'
 import { preservingMarked, SourceBlock, SourceDefinition, SourceFootnoteReference, SourceHtmlBlock, SourceHtmlInline, SourceLinkedImage } from './source-capsules'
-import { imageMarkdown, validateString, SafeCodeBlock, SafeHeading, SafeLink, SafeParagraph } from './markdown-serialization'
+import {
+  imageMarkdown,
+  isSafeRelativeImageSource,
+  SafeCodeBlock,
+  SafeHeading,
+  SafeLink,
+  SafeOrderedList,
+  SafeParagraph,
+  SafeTableCell,
+  SafeTableHeader,
+  SafeTaskItem,
+  validateString,
+} from './markdown-serialization'
 import { SourcePreservation } from './source-preservation'
 import { EditorState } from '@tiptap/pm/state'
 import './style.css'
@@ -21,7 +32,10 @@ declare global {
       load(markdown: string): void
       markdown(): string
       setDarkMode(enabled: boolean): void
+      setReadOnly(enabled: boolean): void
+      setThemeColors(colors: Record<string, string>): void
       setLabels(labels: Record<string, string>, language: string): void
+      flushChanges(): void
       run(command: string): void
       focus(): void
       viewport(): EditorViewport
@@ -30,19 +44,59 @@ declare global {
   }
 }
 
-const IMAGE_EXTENSIONS = /\.(avif|gif|jpe?g|png|svg|webp)(?:[?#].*)?$/i
+const THEME_COLOR_KEYS = new Set([
+  'primary', 'on-primary', 'primary-container', 'surface',
+  'on-surface', 'surface-variant', 'on-surface-variant', 'outline',
+])
+const HEX_COLOR = /^#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?$/
 
 const attachmentImage = Image.extend({
+  parseHTML() {
+    return [{
+      tag: 'img[src]',
+      getAttrs: (element: HTMLElement) => {
+        const src = element.getAttribute('src') ?? ''
+        return isSafeRelativeImageSource(src) ? null : false
+      },
+    }]
+  },
   addAttributes() {
     const parent = this.parent?.() ?? {}
-    return Object.fromEntries(Object.entries(parent).map(([name, attribute]) =>
-      ['src', 'alt', 'title'].includes(name) ? [name, { ...attribute, validate: validateString }] : [name, attribute]))
+    return {
+      ...parent,
+      src: {
+        ...parent.src,
+        parseHTML: (element: HTMLElement) => {
+          const src = element.getAttribute('src')
+          return src && isSafeRelativeImageSource(src) ? src : null
+        },
+        validate: validateString,
+      },
+      alt: { ...parent.alt, validate: validateString },
+      title: { ...parent.title, validate: validateString },
+      width: {
+        default: null,
+        parseHTML: () => null,
+        renderHTML: () => ({}),
+        validate: (value: unknown) => {
+          if (value != null) throw new RangeError('Disallowed image width')
+        },
+      },
+      height: {
+        default: null,
+        parseHTML: () => null,
+        renderHTML: () => ({}),
+        validate: (value: unknown) => {
+          if (value != null) throw new RangeError('Disallowed image height')
+        },
+      },
+    }
   },
   renderMarkdown: node => imageMarkdown(node.attrs),
   addNodeView() {
     return ({ node, editor: currentEditor }) => {
       const source = String(node.attrs.src ?? '')
-      if (IMAGE_EXTENSIONS.test(source)) {
+      if (isSafeRelativeImageSource(source)) {
         const image = document.createElement('img')
         image.src = source
         image.alt = String(node.attrs.alt ?? '')
@@ -65,9 +119,16 @@ const attachmentImage = Image.extend({
           targetBlock = null
         }
 
+        const detachDocumentListeners = () => {
+          document.removeEventListener('pointermove', onPointerMove)
+          document.removeEventListener('pointerup', onPointerUp)
+          document.removeEventListener('pointercancel', onPointerUp)
+        }
+
         const finish = () => {
           if (holdTimer !== undefined) window.clearTimeout(holdTimer)
           holdTimer = undefined
+          detachDocumentListeners()
           clearTarget()
           image.classList.remove('inline-image--dragging')
           dragging = false
@@ -91,6 +152,7 @@ const attachmentImage = Image.extend({
         }
 
         const moveLine = () => {
+          if (!currentEditor.isEditable) return
           const sourceLine = sourceBlock()
           const destination = targetBlock
           if (!sourceLine || !destination) return
@@ -114,11 +176,16 @@ const attachmentImage = Image.extend({
         }
 
         const onPointerDown = (event: PointerEvent) => {
-          if (!event.isPrimary || event.button !== 0) return
+          if (!currentEditor.isEditable || !event.isPrimary || event.button !== 0) return
+          finish()
           pointerId = event.pointerId
           startX = event.clientX
           startY = event.clientY
+          document.addEventListener('pointermove', onPointerMove)
+          document.addEventListener('pointerup', onPointerUp)
+          document.addEventListener('pointercancel', onPointerUp)
           holdTimer = window.setTimeout(() => {
+            if (!currentEditor.isEditable) { finish(); return }
             dragging = true
             image.classList.add('inline-image--dragging')
           }, 420)
@@ -146,9 +213,6 @@ const attachmentImage = Image.extend({
         const onContextMenu = (event: Event) => event.preventDefault()
         image.addEventListener('pointerdown', onPointerDown)
         image.addEventListener('contextmenu', onContextMenu)
-        document.addEventListener('pointermove', onPointerMove)
-        document.addEventListener('pointerup', onPointerUp)
-        document.addEventListener('pointercancel', onPointerUp)
 
         return {
           dom: image,
@@ -156,9 +220,6 @@ const attachmentImage = Image.extend({
             finish()
             image.removeEventListener('pointerdown', onPointerDown)
             image.removeEventListener('contextmenu', onContextMenu)
-            document.removeEventListener('pointermove', onPointerMove)
-            document.removeEventListener('pointerup', onPointerUp)
-            document.removeEventListener('pointercancel', onPointerUp)
           },
         }
       }
@@ -168,32 +229,80 @@ const attachmentImage = Image.extend({
       card.setAttribute('role', 'group')
       card.setAttribute('aria-label', `Attachment ${String(node.attrs.alt ?? 'File')}`)
       card.contentEditable = 'false'
-      card.innerHTML = '<span class="attachment-icon">↓</span><span><strong></strong><small>Attachment</small></span>'
-      const label = card.querySelector('strong')
-      if (label) label.textContent = String(node.attrs.alt ?? 'Attachment')
+      const icon = document.createElement('span')
+      icon.className = 'attachment-icon'
+      icon.textContent = '↓'
+      const meta = document.createElement('span')
+      const label = document.createElement('strong')
+      label.textContent = String(node.attrs.alt ?? 'Attachment')
+      const subtitle = document.createElement('small')
+      subtitle.textContent = 'Attachment'
+      meta.append(label, subtitle)
+      card.append(icon, meta)
       return { dom: card }
     }
   },
 })
 
+const CHANGE_THROTTLE_MS = 150
 const preservation = new SourcePreservation()
 let originalMarkdown = ''
 let dirty = false
+let cachedMarkdown: string | null = null
+let cachedDoc: unknown = null
 let suppressUpdates = false
 let loadedSuccessfully = true
+let changeTimer: number | undefined
+let changePending = false
+let lastFormattingKey: string | null = null
+
+function clearChangeTimer() {
+  if (changeTimer !== undefined) {
+    window.clearTimeout(changeTimer)
+    changeTimer = undefined
+  }
+  changePending = false
+}
+
+function emitChange() {
+  if (!editor.isDestroyed) post({ type: 'changed', markdown: exactMarkdown() })
+}
+
+function scheduleChangeCooldown() {
+  changeTimer = window.setTimeout(() => {
+    if (editor.isDestroyed) { clearChangeTimer(); return }
+    if (changePending) {
+      changePending = false
+      emitChange()
+      scheduleChangeCooldown()
+    } else {
+      changeTimer = undefined
+    }
+  }, CHANGE_THROTTLE_MS)
+}
+
+function flushChanges() {
+  if (changePending) {
+    clearChangeTimer()
+    emitChange()
+  }
+}
 
 const editor = new Editor({
   element: document.querySelector('#editor') as HTMLElement,
   extensions: [
-    StarterKit.configure({ paragraph: false, heading: false, codeBlock: false, link: false }),
+    StarterKit.configure({ paragraph: false, heading: false, codeBlock: false, link: false, orderedList: false }),
     SafeParagraph,
     SafeHeading,
     SafeCodeBlock,
+    SafeOrderedList,
     // Links never navigate the editor document; the native client blocks every other page.
     SafeLink.configure({ openOnClick: false }),
-    TableKit.configure({ table: { resizable: false } }),
+    TableKit.configure({ table: { resizable: false }, tableCell: false, tableHeader: false }),
+    SafeTableCell,
+    SafeTableHeader,
     TaskList,
-    TaskItem.configure({ nested: true }),
+    SafeTaskItem.configure({ nested: true }),
     attachmentImage,
     MarkdownAlert,
     SourceHtmlBlock,
@@ -220,10 +329,19 @@ const editor = new Editor({
   onUpdate: () => {
     if (suppressUpdates) return
     dirty = true
-    post({ type: 'changed', markdown: preservation.serialize(editor) })
+    cachedMarkdown = null
+    cachedDoc = null
+    if (changeTimer === undefined) {
+      emitChange()
+      scheduleChangeCooldown()
+    } else {
+      changePending = true
+    }
   },
-  onTransaction: ({ editor: currentEditor }) => {
-    if (currentEditor.isFocused) postActiveFormatting(currentEditor)
+  onTransaction: ({ editor: currentEditor, transaction }) => {
+    if (!currentEditor.isFocused) return
+    if (!transaction.docChanged && !transaction.selectionSet && !transaction.storedMarksSet) return
+    postActiveFormatting(currentEditor)
   },
 })
 
@@ -287,33 +405,46 @@ function post(payload: Record<string, unknown>) {
 }
 
 function exactMarkdown() {
-  return dirty ? preservation.serialize(editor) : originalMarkdown
+  if (!dirty) return originalMarkdown
+  if (cachedMarkdown !== null && cachedDoc === editor.state.doc) return cachedMarkdown
+  cachedDoc = editor.state.doc
+  cachedMarkdown = preservation.serialize(editor)
+  return cachedMarkdown
 }
 
-function postActiveFormatting(currentEditor: Editor = editor) {
-  post({ type: 'formatting', commands: activeFormatting(currentEditor) })
+function postActiveFormatting(currentEditor: Editor = editor): string[] {
+  const active = activeFormatting(currentEditor)
+  const key = active.join(',')
+  if (key === lastFormattingKey) return active
+  lastFormattingKey = key
+  post({ type: 'formatting', commands: active })
+  return active
 }
 
-function activeFormatting(currentEditor: Editor = editor) {
-  return [
-    { command: 'bold', active: currentEditor.isActive('bold') },
-    { command: 'italic', active: currentEditor.isActive('italic') },
-    { command: 'underline', active: currentEditor.isActive('underline') },
-    { command: 'strikethrough', active: currentEditor.isActive('strike') },
-    { command: 'heading', active: currentEditor.isActive('heading', { level: 2 }) },
-    { command: 'bullet', active: currentEditor.isActive('bulletList') },
-    { command: 'numbered', active: currentEditor.isActive('orderedList') },
-    { command: 'task', active: currentEditor.isActive('taskList') },
-    { command: 'quote', active: currentEditor.isActive('blockquote') },
-    { command: 'code', active: currentEditor.isActive('codeBlock') },
-    { command: 'table', active: currentEditor.isActive('table') },
-  ].filter(({ active }) => active).map(({ command }) => command)
+function activeFormatting(currentEditor: Editor = editor): string[] {
+  const active: string[] = []
+  if (currentEditor.isActive('bold')) active.push('bold')
+  if (currentEditor.isActive('italic')) active.push('italic')
+  if (currentEditor.isActive('underline')) active.push('underline')
+  if (currentEditor.isActive('strike')) active.push('strikethrough')
+  if (currentEditor.isActive('heading', { level: 2 })) active.push('heading')
+  if (currentEditor.isActive('bulletList')) active.push('bullet')
+  if (currentEditor.isActive('orderedList')) active.push('numbered')
+  if (currentEditor.isActive('taskList')) active.push('task')
+  if (currentEditor.isActive('blockquote')) active.push('quote')
+  if (currentEditor.isActive('codeBlock')) active.push('code')
+  if (currentEditor.isActive('table')) active.push('table')
+  return active
 }
 
 function load(markdown: string) {
   if (loadedSuccessfully && markdown === exactMarkdown()) return
+  clearChangeTimer()
   originalMarkdown = markdown
   dirty = false
+  cachedMarkdown = null
+  cachedDoc = null
+  lastFormattingKey = null
   suppressUpdates = true
   try {
     const parsed = preservation.parse(editor, markdown)
@@ -358,6 +489,20 @@ function setDarkMode(enabled: boolean) {
   document.documentElement.classList.toggle('dark', enabled)
 }
 
+function setReadOnly(enabled: boolean) {
+  editor.setEditable(!enabled, false)
+  document.documentElement.classList.toggle('readonly', enabled)
+}
+
+function setThemeColors(colors: Record<string, string>) {
+  if (!colors || typeof colors !== 'object') return
+  for (const [name, value] of Object.entries(colors)) {
+    if (THEME_COLOR_KEYS.has(name) && typeof value === 'string' && HEX_COLOR.test(value)) {
+      document.documentElement.style.setProperty(`--kgs-${name}`, value)
+    }
+  }
+}
+
 function execute(command: string) {
   const chain = editor.chain()
   switch (command) {
@@ -375,17 +520,19 @@ function execute(command: string) {
     case 'undo': chain.undo().run(); break
     case 'redo': chain.redo().run(); break
   }
-  const active = activeFormatting()
-  post({ type: 'formatting', commands: active })
-  return active
+  flushChanges()
+  return postActiveFormatting()
 }
 
 function run(command: string) {
+  if (editor.isDestroyed) return
   // A native toolbar click moves Android focus away from the WebView. Tiptap's
   // focus command completes on the next frame; applying a stored mark before
   // that frame lets the later focus transaction clear it again.
   editor.commands.focus()
-  window.requestAnimationFrame(() => execute(command))
+  window.requestAnimationFrame(() => {
+    if (!editor.isDestroyed) execute(command)
+  })
 }
 
 function focus() {
@@ -396,15 +543,35 @@ const viewportAccess = viewportBridge(editor, exactMarkdown)
 
 // The host remembers where each Note was read, so a recreated editor (a fold,
 // rotation or relaunch) can return to the same content.
-let viewportReport = 0
-function reportViewport() {
-  window.clearTimeout(viewportReport)
+let viewportReport: number | undefined
+function reportViewport(delayMs: number) {
+  if (viewportReport !== undefined) window.clearTimeout(viewportReport)
   viewportReport = window.setTimeout(() => {
+    viewportReport = undefined
+    if (editor.isDestroyed) return
     try { post({ type: 'viewport', viewport: viewportAccess.viewport() }) } catch { /* layout not ready */ }
-  }, 150)
+  }, delayMs)
 }
-window.addEventListener('scroll', reportViewport, { passive: true })
-editor.on('selectionUpdate', reportViewport)
+const onScroll = () => reportViewport(150)
+const onSelectionUpdate = () => reportViewport(400)
+const onVisibilityChange = () => { if (document.hidden) flushChanges() }
+window.addEventListener('scroll', onScroll, { passive: true })
+editor.on('selectionUpdate', onSelectionUpdate)
+editor.on('blur', flushChanges)
+document.addEventListener('visibilitychange', onVisibilityChange)
+window.addEventListener('pagehide', flushChanges)
+editor.on('destroy', () => {
+  clearChangeTimer()
+  if (viewportReport !== undefined) {
+    window.clearTimeout(viewportReport)
+    viewportReport = undefined
+  }
+  window.removeEventListener('scroll', onScroll)
+  editor.off('selectionUpdate', onSelectionUpdate)
+  editor.off('blur', flushChanges)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  window.removeEventListener('pagehide', flushChanges)
+})
 
 // Links never navigate the editor document: the host opens Notes in the app and
 // everything else outside it. A tap while typing still places the caret, so
@@ -432,5 +599,16 @@ document.addEventListener('click', event => {
   if ((event.target as Element | null)?.closest?.('a[href]')) event.preventDefault()
 }, true)
 
-window.kgsEditor = { load, markdown: exactMarkdown, setDarkMode, setLabels, run, focus, ...viewportAccess }
+window.kgsEditor = {
+  load,
+  markdown: exactMarkdown,
+  setDarkMode,
+  setReadOnly,
+  setThemeColors,
+  setLabels,
+  flushChanges,
+  run,
+  focus,
+  ...viewportAccess,
+}
 post({ type: 'ready' })

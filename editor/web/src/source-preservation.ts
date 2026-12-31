@@ -85,24 +85,30 @@ export class SourcePreservation {
     this.source = markdown
     this.groups = []
     this.identity = new Map()
-    this.lineEnding = /\r\n/.test(markdown) && !/(^|[^\r])\n/.test(markdown) ? '\r\n' : '\n'
+    const hasCr = markdown.includes('\r')
+    this.lineEnding = hasCr && /\r\n/.test(markdown) && !/(^|[^\r])\n/.test(markdown) ? '\r\n' : '\n'
     this.active = false
     if (!instrumented) return
 
-    const normalized = markdown.replace(/\r\n|\r/g, '\n')
+    const normalized = hasCr ? markdown.replace(/\r\n|\r/g, '\n') : markdown
     // The lexer rewrites whitespace at the very end of a Note, such as the space of
     // a final empty list item. The last block keeps the exact source either way.
     if (records.map(record => record.raw).join('').trimEnd() !== normalized.trimEnd()) return
     if (records.reduce((sum, record) => sum + record.count, 0) !== nodeCount) return
 
-    // Map normalized offsets back to the original text (CRLF and lone CR).
-    const original: number[] = []
-    for (let index = 0; index < markdown.length; index += 1) {
-      original.push(index)
-      if (markdown[index] === '\r' && markdown[index + 1] === '\n') index += 1
+    let originalOffset: (offset: number) => number
+    if (!hasCr) {
+      originalOffset = offset => Math.min(offset, markdown.length)
+    } else {
+      // Map normalized offsets back to the original text (CRLF and lone CR).
+      const original: number[] = []
+      for (let index = 0; index < markdown.length; index += 1) {
+        original.push(index)
+        if (markdown[index] === '\r' && markdown[index + 1] === '\n') index += 1
+      }
+      original.push(markdown.length)
+      originalOffset = offset => original[Math.min(offset, normalized.length)]
     }
-    original.push(markdown.length)
-    const originalOffset = (offset: number) => original[Math.min(offset, normalized.length)]
 
     let offset = 0
     let pendingStart: number | undefined
@@ -182,8 +188,14 @@ export class SourcePreservation {
       if (text.trim() || lastPart) texts.push(lastPart ? text : text.replace(/(?:\r?\n)+$/, ''))
     })
     if (!texts.length) return ''
-    let result = texts.map((text, index) => index === 0 ? text : text.replace(/^(?:\r?\n)+/, ''))
-      .reduce((joined, text) => joined.replace(/(?:\r?\n)+$/, '') + this.lineEnding + this.lineEnding + text)
+    const lastIndex = texts.length - 1
+    for (let index = 0; index <= lastIndex; index += 1) {
+      let text = texts[index]
+      if (index > 0) text = text.replace(/^(?:\r?\n)+/, '')
+      if (index < lastIndex) text = text.replace(/(?:\r?\n)+$/, '')
+      texts[index] = text
+    }
+    let result = texts.join(this.lineEnding + this.lineEnding)
     // Keep the Note's final newline convention when the last block was edited.
     if (/\n$/.test(this.source) && !/\n$/.test(result)) result += this.lineEnding
     return result

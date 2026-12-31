@@ -7,7 +7,7 @@ fun normalizedCategoryPath(value: String): String {
         "Enter a valid Category name"
     }
     val normalized = parts.map {
-        it.replace(Regex("[\\p{Cc}\\\\/:*?\"<>|]"), " ").replace(Regex("\\s+"), " ").trim(' ', '.')
+        it.replace(InvalidFilenameChars, " ").replace(WhitespaceRun, " ").trim(' ', '.')
     }
     require(normalized.none(String::isEmpty)) { "Enter a valid Category name" }
     return normalized.joinToString("/")

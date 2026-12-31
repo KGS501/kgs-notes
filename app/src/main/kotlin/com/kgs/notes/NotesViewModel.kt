@@ -38,20 +38,26 @@ import com.kgs.notes.nextcloud.NextcloudLoginFlow
 import com.kgs.notes.nextcloud.NextcloudNotesSource
 import com.kgs.notes.nextcloud.UnsupportedNotesApi
 import com.kgs.notes.nextcloud.canonicalNextcloudServerAddress
+import java.io.InputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -112,6 +118,8 @@ enum class DarkModePreference(val labelRes: Int) {
     LIGHT(UiR.ui_light),
     DARK(UiR.ui_dark),
 }
+
+data class AppAppearance(val theme: NotesTheme, val darkMode: DarkModePreference)
 
 enum class NoteFormatPreference(val labelRes: Int, val nextcloudSuffix: String?) {
     MARKDOWN(UiR.ui_markdown_md, ".md"),
@@ -227,26 +235,65 @@ data class NotesUiState(
     val exportRequest: NoteExportRequest? = null,
 )
 
-class NotesViewModel internal constructor(
+class NotesViewModel private constructor(
     application: Application,
-    private val engine: NotesEngine,
-    private val preferences: SharedPreferences = application.getSharedPreferences(
-        PREFERENCES_NAME,
-        Application.MODE_PRIVATE,
-    ),
-    private val accountStore: NextcloudAccountStore = NextcloudAccountStore(
-        application.noBackupFilesDir.resolve("nextcloud-accounts").toPath(),
-    ),
-    private val loginFlow: NextcloudLoginFlow = HttpNextcloudLoginFlow(),
+    initialEngine: NotesEngine?,
+    private val engineFactory: (() -> NotesEngine)?,
+    private val preferences: SharedPreferences,
+    private val accountStore: NextcloudAccountStore,
+    private val loginFlow: NextcloudLoginFlow,
 ) : AndroidViewModel(application) {
     private val strings get() = getApplication<Application>().localizedResources()
+
+    internal constructor(
+        application: Application,
+        engine: NotesEngine,
+        preferences: SharedPreferences = application.getSharedPreferences(
+            PREFERENCES_NAME,
+            Application.MODE_PRIVATE,
+        ),
+        accountStore: NextcloudAccountStore = NextcloudAccountStore(
+            application.noBackupFilesDir.resolve("nextcloud-accounts").toPath(),
+        ),
+        loginFlow: NextcloudLoginFlow = HttpNextcloudLoginFlow(),
+    ) : this(
+        application = application,
+        initialEngine = engine,
+        engineFactory = null,
+        preferences = preferences,
+        accountStore = accountStore,
+        loginFlow = loginFlow,
+    )
+
     constructor(application: Application) : this(
         application = application,
-        engine = ConnectedNotesEngine.open(
-            localRoot = application.filesDir.resolve("local-source").toPath(),
-            workingCopyRoot = application.noBackupFilesDir.resolve("working-copies").toPath(),
+        initialEngine = null,
+        engineFactory = {
+            ConnectedNotesEngine.open(
+                localRoot = application.filesDir.resolve("local-source").toPath(),
+                workingCopyRoot = application.noBackupFilesDir.resolve("working-copies").toPath(),
+            )
+        },
+        preferences = application.getSharedPreferences(
+            PREFERENCES_NAME,
+            Application.MODE_PRIVATE,
         ),
+        accountStore = NextcloudAccountStore(
+            application.noBackupFilesDir.resolve("nextcloud-accounts").toPath(),
+        ),
+        loginFlow = HttpNextcloudLoginFlow(),
     )
+
+    private val engineFlow = MutableStateFlow(initialEngine)
+    private val engineDeferred = CompletableDeferred<NotesEngine>().apply {
+        if (initialEngine != null) complete(initialEngine)
+    }
+    private val mutableReady = MutableStateFlow(initialEngine != null)
+    val isReady: StateFlow<Boolean> = mutableReady.asStateFlow()
+
+    private suspend inline fun <T> ioEngine(crossinline block: suspend NotesEngine.() -> T): T =
+        withContext(Dispatchers.IO) { engineDeferred.await().block() }
+
     private val primarySlot = EditorSlot()
     private val secondarySlot = EditorSlot()
     private val activePane = MutableStateFlow(NotePane.PRIMARY)
@@ -292,6 +339,18 @@ class NotesViewModel internal constructor(
                 ?: NoteFormatPreference.MARKDOWN,
         ),
     )
+
+    val appearance: StateFlow<AppAppearance> = controls
+        .map { AppAppearance(it.theme, it.darkMode) }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = AppAppearance(controls.value.theme, controls.value.darkMode),
+        )
+
+    private val previewModeOverrides = MutableStateFlow(loadPreviewModeOverrides(preferences))
+
     private var contentSave: Job?
         get() = slot.contentSave
         set(value) { slot.contentSave = value }
@@ -316,6 +375,34 @@ class NotesViewModel internal constructor(
     private val markdownEditor = DefaultMarkdownEditor()
     private val externalFiles = ExternalFileSession(application, viewModelScope)
 
+    private val readOnlyBlockedOperations = setOf(
+        NoteSelectionOperation.CATEGORY,
+        NoteSelectionOperation.MOVE,
+        NoteSelectionOperation.TRASH,
+        NoteSelectionOperation.DELETE,
+    )
+
+    private val pendingSyncStates = setOf(
+        NoteSyncState.SAVED_LOCALLY,
+        NoteSyncState.SYNCING,
+        NoteSyncState.NEEDS_ATTENTION,
+    )
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val engineLibrary: Flow<LibrarySnapshot> = engineFlow.flatMapLatest { engine ->
+        engine?.library ?: flowOf(LibrarySnapshot())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val engineSources: Flow<List<SourceDescriptor>> = engineFlow.flatMapLatest { engine ->
+        engine?.sources ?: flowOf(emptyList())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val engineUnreadable: Flow<List<UnreadableRecord>> = engineFlow.flatMapLatest { engine ->
+        engine?.unreadableRecords ?: flowOf(emptyList())
+    }
+
     private val openNotes = combine(primarySlot.note, secondarySlot.note, activePane) { primary, secondary, active ->
         Triple(primary, secondary, active)
     }
@@ -323,15 +410,59 @@ class NotesViewModel internal constructor(
     /** Normalized full Markdown per Note, loaded off the main thread only while a search is active. */
     private val searchIndex = MutableStateFlow<Map<NoteId, IndexedBody>>(emptyMap())
 
-    private val libraryUi = combine(
-        engine.library,
-        engine.sources,
-        openNotes,
-        controls,
+    private val libraryControlsSlice = controls.map { c ->
+        LibraryControlsSlice(
+            destination = c.destination,
+            filter = c.filter,
+            libraryCategory = c.libraryCategory,
+            hiddenSourceIds = c.hiddenSourceIds,
+            query = c.query,
+            sort = c.sort,
+            ascending = c.ascending,
+            groupByDate = c.groupByDate,
+            localeTag = c.localeTag,
+            defaultEditorMode = c.defaultEditorMode,
+        )
+    }.distinctUntilChanged()
+
+    private val isSearching = controls.map { it.query.isNotBlank() }.distinctUntilChanged()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val activeDraftsForSearch: Flow<Map<NoteId, String>> = isSearching.flatMapLatest { searching ->
+        if (!searching) flowOf(emptyMap())
+        else combine(primarySlot.note, secondarySlot.note) { primary, secondary ->
+            buildMap {
+                primary?.let { put(it.id, it.markdown) }
+                secondary?.let { put(it.id, it.markdown) }
+            }
+        }
+    }.distinctUntilChanged()
+
+    private val selectedCategorySlice: Flow<String?> = openNotes
+        .map { (primary, secondary, active) ->
+            (if (active == NotePane.PRIMARY) primary else secondary)?.category
+        }
+        .distinctUntilChanged()
+
+    private val libraryInputs = combine(
+        engineLibrary,
+        engineSources,
+        libraryControlsSlice,
+        previewModeOverrides,
+    ) { library, sources, slice, overrides ->
+        LibraryInputs(library, sources, slice, overrides)
+    }
+
+    private val libraryProjection = combine(
+        libraryInputs,
         searchIndex,
-    ) { library, sourceDescriptors, (primaryNote, secondaryNote, active), controls, indexedBodies ->
-        val selectedNote = if (active == NotePane.PRIMARY) primaryNote else secondaryNote
-        val otherNote = if (active == NotePane.PRIMARY) secondaryNote else primaryNote
+        activeDraftsForSearch,
+        selectedCategorySlice,
+    ) { inputs, indexedBodies, drafts, selectedCategory ->
+        val library = inputs.library
+        val sourceDescriptors = inputs.sources
+        val slice = inputs.controls
+        val overrides = inputs.previewModeOverrides
         val descriptorsById = sourceDescriptors.associateBy(SourceDescriptor::id)
         val allSourceIds = buildList {
             sourceDescriptors.forEach { descriptor ->
@@ -341,59 +472,76 @@ class NotesViewModel internal constructor(
                 if (note.sourceId !in this) add(note.sourceId)
             }
         }
-        val visible: (NoteSummary) -> Boolean = { it.sourceId !in controls.hiddenSourceIds }
-        val candidates = when (controls.destination) {
-            LibraryDestination.NOTES -> library.forFilter(controls.filter)
+        val visible: (NoteSummary) -> Boolean = { it.sourceId !in slice.hiddenSourceIds }
+        val candidates = when (slice.destination) {
+            LibraryDestination.NOTES -> library.forFilter(slice.filter)
             LibraryDestination.TRASH -> library.trash
             LibraryDestination.SETTINGS -> emptyList()
         }
         val notes = candidates.filter(visible).filter { note ->
-            controls.destination != LibraryDestination.NOTES || controls.libraryCategory == null || note.category == controls.libraryCategory
+            slice.destination != LibraryDestination.NOTES || slice.libraryCategory == null || note.category == slice.libraryCategory
         }.let { filtered ->
-            val terms = searchTerms(controls.query)
+            val terms = searchTerms(slice.query)
             if (terms.isEmpty()) return@let filtered
             // An open page's draft is searchable before its debounced save reaches the engine.
-            val drafts = listOfNotNull(primaryNote, secondaryNote).associate { it.id to it.markdown }
             filtered.filter { note ->
                 val body = drafts[note.id]?.let(::normalizeForSearch)
                     ?: indexedBodies[note.id]?.text
                     ?: normalizeForSearch(note.previewMarkdown)
                 matchesSearch(terms, listOf(normalizeForSearch(note.title), normalizeForSearch(note.category), body))
             }
-        }.sortedWith(controls.comparator())
-        NotesUiState(
+        }.sortedWith(slice.comparator())
+        LibraryProjection(
             notes = notes,
-            selectedNote = selectedNote,
-            activePane = active,
-            otherPane = otherNote?.let { note ->
-                PaneNote(
-                    note,
-                    slotFor(active.other).editorMode ?: previewModeFor(note.id, controls.defaultEditorMode),
-                    saveFailed = active.other in controls.failedPanes,
-                )
-            },
-            saveFailed = active in controls.failedPanes,
-            exportRequest = controls.exportRequest,
             categories = (library.active.map(NoteSummary::category) + library.categories.values.flatten() +
-                listOfNotNull(selectedNote?.category))
+                listOfNotNull(selectedCategory))
                 .filter(String::isNotBlank)
                 .distinct(),
             managedCategories = managedCategoryList(library),
-            managingCategories = controls.managingCategories,
-            editorLayout = controls.editorLayout,
-            splitFraction = controls.splitFraction,
             sources = allSourceIds.map { id ->
                 SourceChoice(
                     id = id,
                     name = if (id == LocalSourceId) strings.getString(UiR.ui_local_source) else descriptorsById[id]?.name
                         ?: strings.getString(UiR.ui_disconnected),
-                    visible = id !in controls.hiddenSourceIds,
+                    visible = id !in slice.hiddenSourceIds,
                     connected = id in descriptorsById,
                     supportsAttachments = descriptorsById[id]?.capabilities?.attachments == true,
                     writable = descriptorsById[id]?.capabilities?.writable == true,
                     categories = descriptorsById[id]?.capabilities?.categories == true,
                 )
             },
+            pendingSyncCount = library.active.count { note -> visible(note) && note.needsSyncNotice },
+            previewModes = notes.associate { it.id to previewModeFor(it.id, slice.defaultEditorMode, overrides) },
+        )
+    }
+
+    private val uiShell = combine(
+        libraryProjection,
+        openNotes,
+        controls,
+        previewModeOverrides,
+    ) { projection, (primaryNote, secondaryNote, active), controls, overrides ->
+        val selectedNote = if (active == NotePane.PRIMARY) primaryNote else secondaryNote
+        val otherNote = if (active == NotePane.PRIMARY) secondaryNote else primaryNote
+        NotesUiState(
+            notes = projection.notes,
+            selectedNote = selectedNote,
+            activePane = active,
+            otherPane = otherNote?.let { note ->
+                PaneNote(
+                    note,
+                    slotFor(active.other).editorMode ?: previewModeFor(note.id, controls.defaultEditorMode, overrides),
+                    saveFailed = active.other in controls.failedPanes,
+                )
+            },
+            saveFailed = active in controls.failedPanes,
+            exportRequest = controls.exportRequest,
+            categories = projection.categories,
+            managedCategories = projection.managedCategories,
+            managingCategories = controls.managingCategories,
+            editorLayout = controls.editorLayout,
+            splitFraction = controls.splitFraction,
+            sources = projection.sources,
             filter = controls.filter,
             query = controls.query,
             sort = controls.sort,
@@ -403,10 +551,10 @@ class NotesViewModel internal constructor(
             destination = controls.destination,
             libraryCategory = controls.libraryCategory,
             libraryHome = controls.libraryHome,
-            pendingSyncCount = library.active.count { note -> visible(note) && note.needsSyncNotice },
+            pendingSyncCount = projection.pendingSyncCount,
             syncingSources = controls.syncingSources,
             editorMode = controls.editorMode,
-            previewModes = notes.associate { it.id to previewModeFor(it.id, controls.defaultEditorMode) },
+            previewModes = projection.previewModes,
             attachmentMetadataPreference = controls.attachmentMetadataPreference,
             saving = controls.saving,
             changingSource = controls.movingNoteId != null && controls.movingNoteId == selectedNote?.id,
@@ -421,30 +569,33 @@ class NotesViewModel internal constructor(
     }
 
     // Typing in an External File does not rebuild or sort the entire Note library.
-    val state: StateFlow<NotesUiState> = combine(libraryUi, externalFiles.state, engine.unreadableRecords) { library, file, unreadable ->
-        library.copy(externalFile = file, unreadableRecords = unreadable)
+    val state: StateFlow<NotesUiState> = combine(uiShell, externalFiles.state, engineUnreadable) { shell, file, unreadable ->
+        shell.copy(externalFile = file, unreadableRecords = unreadable)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = NotesUiState(
-            sources = listOf(SourceChoice(LocalSourceId, strings.getString(UiR.ui_local_source), true)),
-            editorLayout = controls.value.editorLayout,
-            theme = controls.value.theme,
-            darkMode = controls.value.darkMode,
-            defaultEditorMode = controls.value.defaultEditorMode,
-            libraryView = controls.value.libraryView,
-            groupByDate = controls.value.groupByDate,
-            notes = engine.library.value.active,
-            previewModes = engine.library.value.active.associate { it.id to previewModeFor(it.id) },
-        ),
+        initialValue = run {
+            val initialActive = initialEngine?.library?.value?.active.orEmpty()
+            NotesUiState(
+                sources = listOf(SourceChoice(LocalSourceId, strings.getString(UiR.ui_local_source), true)),
+                editorLayout = controls.value.editorLayout,
+                theme = controls.value.theme,
+                darkMode = controls.value.darkMode,
+                defaultEditorMode = controls.value.defaultEditorMode,
+                libraryView = controls.value.libraryView,
+                groupByDate = controls.value.groupByDate,
+                notes = initialActive,
+                previewModes = initialActive.associate { it.id to previewModeFor(it.id) },
+            )
+        },
     )
 
     init {
         viewModelScope.launch {
-            engine.library.collect {
+            engineLibrary.collect {
                 for (open in listOf(primarySlot, secondarySlot)) {
                     val id = open.note.value?.id ?: continue
-                    val current = engine.note(id)
+                    val current = ioEngine { note(id) }
                     if (current == null) {
                         // Deleted elsewhere, e.g. from the adjacent library: a clean page must not keep
                         // offering actions for a Note that no longer exists. Drafts and transfers stay.
@@ -458,20 +609,46 @@ class NotesViewModel internal constructor(
             }
         }
         viewModelScope.launch {
-            combine(engine.library, controls.map { it.query.isNotBlank() }.distinctUntilChanged()) { library, searching ->
+            combine(engineLibrary, isSearching) { library, searching ->
                 library.takeIf { searching }
-            }.collectLatest { library -> if (library != null) refreshSearchIndex(library) }
+            }.collectLatest { library ->
+                if (library == null) searchIndex.value = emptyMap()
+                else refreshSearchIndex(library)
+            }
         }
-        if (engine is ConnectedNotesEngine) {
+        if (initialEngine != null) {
+            if (initialEngine is ConnectedNotesEngine) {
+                viewModelScope.launch {
+                    try {
+                        restoreConnectedSources()
+                    } finally {
+                        sourcesReady.complete(Unit)
+                    }
+                }
+            } else {
+                sourcesReady.complete(Unit)
+            }
+        } else {
             viewModelScope.launch {
+                val opened = try {
+                    val created = withContext(Dispatchers.IO) { requireNotNull(engineFactory)() }
+                    engineFlow.value = created
+                    engineDeferred.complete(created)
+                    created
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    engineDeferred.completeExceptionally(failure)
+                    null
+                } finally {
+                    mutableReady.value = true
+                }
                 try {
-                    restoreConnectedSources()
+                    if (opened is ConnectedNotesEngine) restoreConnectedSources()
                 } finally {
                     sourcesReady.complete(Unit)
                 }
             }
-        } else {
-            sourcesReady.complete(Unit)
         }
     }
 
@@ -480,13 +657,16 @@ class NotesViewModel internal constructor(
         viewModelScope.launch {
             sourcesReady.await()
             if (!flushSelectedContent(s)) return@launch
-            s.note.value?.id?.let { engine.close(it) }
-            val sourceId = controls.value.defaultSourceId.takeIf { preferred ->
-                engine.sources.value.any { it.id == preferred }
-            } ?: LocalSourceId
+            val closingId = s.note.value?.id
+            val preferredSourceId = controls.value.defaultSourceId
+            val category = controls.value.libraryCategory.orEmpty()
             // Draft files are written off the main thread so the New Note morph starts on time.
-            val opened = withContext(Dispatchers.IO) {
-                engine.openEditingSession(engine.createDraft(category = controls.value.libraryCategory.orEmpty(), sourceId = sourceId))
+            val opened = ioEngine {
+                closingId?.let { close(it) }
+                val sourceId = preferredSourceId.takeIf { preferred ->
+                    sources.value.any { it.id == preferred }
+                } ?: LocalSourceId
+                openEditingSession(createDraft(category = category, sourceId = sourceId))
             }
             // The mode goes first so whoever sees the Note also sees its mode.
             setSlotEditorMode(s, controls.value.defaultEditorMode)
@@ -494,7 +674,10 @@ class NotesViewModel internal constructor(
         }
     }
 
-    private val editorPositions = mutableMapOf<NoteId, EditorPosition>()
+    private val editorPositions = object : LinkedHashMap<NoteId, EditorPosition>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<NoteId, EditorPosition>): Boolean =
+            size > MAX_EDITOR_POSITIONS
+    }
 
     fun editorPosition(id: NoteId): EditorPosition? = editorPositions[id]
 
@@ -503,7 +686,7 @@ class NotesViewModel internal constructor(
     }
 
     fun resolveLink(from: Note, href: String): NoteLinkTarget =
-        resolveNoteLink(href, from.sourceId, from.category, engine.library.value.active)
+        resolveNoteLink(href, from.sourceId, from.category, engineFlow.value?.library?.value?.active.orEmpty())
 
     fun selectNote(id: NoteId) {
         // One Editing Session per Note: a Note already open on the other page is focused there.
@@ -516,8 +699,11 @@ class NotesViewModel internal constructor(
         viewModelScope.launch {
             // A draft that could not be saved keeps its page until it is retried, copied, or discarded.
             if (!flushSelectedContent(s)) return@launch
-            s.note.value?.id?.takeIf { it != id }?.let { engine.close(it) }
-            val opened = engine.openEditingSession(id)
+            val closingId = s.note.value?.id?.takeIf { it != id }
+            val opened = ioEngine {
+                closingId?.let { close(it) }
+                openEditingSession(id)
+            }
             // The mode is published first, so the Note never appears in another editor for a frame.
             setSlotEditorMode(s, previewModeFor(id))
             s.note.value = opened
@@ -561,7 +747,7 @@ class NotesViewModel internal constructor(
                         primarySlot.saveFailed = secondarySlot.saveFailed
                     }
                 } else {
-                    engine.close(leftNote.id)
+                    ioEngine { close(leftNote.id) }
                 }
                 resetSlot(secondarySlot)
             }
@@ -581,7 +767,7 @@ class NotesViewModel internal constructor(
                 externalFiles.open(request, controls.value.defaultEditorMode) {
                     for (open in listOf(primarySlot, secondarySlot)) {
                         if (!flushSelectedContent(open)) throw ExternalFileProblem(UiR.ui_your_latest_changes_couldn_t_be_saved_they_are_kept_on_screen)
-                        open.note.value?.id?.let { engine.close(it) }
+                        open.note.value?.id?.let { id -> ioEngine { close(id) } }
                         open.note.value = null
                     }
                     activatePane(NotePane.PRIMARY)
@@ -618,12 +804,12 @@ class NotesViewModel internal constructor(
                 if (sourceId != LocalSourceId) sourcesReady.await()
                 val s = slot
                 check(flushSelectedContent(s)) { "The open Note couldn't be saved" }
-                s.note.value?.id?.let { engine.close(it) }
+                s.note.value?.id?.let { closingId -> ioEngine { close(closingId) } }
                 s.note.value = null
-                val destination = engine.sources.value.firstOrNull { it.id == sourceId }
+                val destination = ioEngine { sources.value.firstOrNull { it.id == sourceId } }
                 require(destination?.capabilities?.writable == true) { strings.getString(UiR.ui_choose_a_connected_writable_source) }
                 // Retain the new identity before subsequent writes so retrying never duplicates a copy.
-                val existing = existingId?.let { engine.note(it) }
+                val existing = existingId?.let { id -> ioEngine { note(id) } }
                 // An independently edited copy must survive a retry of the file operation.
                 val reusable = existing?.takeIf { candidate ->
                     candidate.syncState != NoteSyncState.NEEDS_ATTENTION &&
@@ -632,16 +818,25 @@ class NotesViewModel internal constructor(
                                 (previousTitle == null || candidate.title == previousTitle)))
                 }
                 val id = reusable?.id
-                    ?: engine.createDraft(sourceId = sourceId).also { rememberId(it, null) }
-                engine.updateContent(id, text)
-                engine.rename(id, title.ifBlank { "Untitled Note" })
-                rememberId(id, engine.note(id)?.title)
-                engine.close(id)
-                val finalId = if (engine.note(id)?.sourceId != sourceId) engine.moveToSource(id, sourceId) else id
-                if (finalId != id) rememberId(finalId, engine.note(finalId)?.title)
+                    ?: ioEngine { createDraft(sourceId = sourceId) }.also { rememberId(it, null) }
+                val renamedTitle = ioEngine {
+                    updateContent(id, text)
+                    rename(id, title.ifBlank { "Untitled Note" })
+                    note(id)?.title
+                }
+                rememberId(id, renamedTitle)
+                val (finalId, movedTitle) = ioEngine {
+                    close(id)
+                    val targetId = if (note(id)?.sourceId != sourceId) moveToSource(id, sourceId) else id
+                    val targetTitle = if (targetId != id) note(targetId)?.title else null
+                    targetId to targetTitle
+                }
+                if (finalId != id) rememberId(finalId, movedTitle)
+                val opened = ioEngine { requireNotNull(openEditingSession(finalId)) }
                 preferences.edit().putString(previewModeKey(finalId), mode.name).apply()
-                s.note.value = requireNotNull(engine.openEditingSession(finalId))
+                previewModeOverrides.update { it + (finalId to mode) }
                 setSlotEditorMode(s, mode)
+                s.note.value = opened
                 controls.update { it.copy(destination = LibraryDestination.NOTES, libraryCategory = null) }
                 if (sourceId != LocalSourceId) scheduleSynchronization(finalId)
             }
@@ -682,8 +877,11 @@ class NotesViewModel internal constructor(
         viewModelScope.launch {
             try {
                 // Favorites stay available for read-only Notes; the Source accepts that one change.
-                engine.toggleFavorite(id)
-                if (s.note.value?.id == id) s.note.value = engine.note(id)?.withPendingDisplayMetadata(s)
+                val updated = ioEngine {
+                    toggleFavorite(id)
+                    note(id)
+                }
+                if (s.note.value?.id == id) s.note.value = updated?.withPendingDisplayMetadata(s)
                 scheduleSynchronization(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -712,33 +910,27 @@ class NotesViewModel internal constructor(
         showSaving()
         viewModelScope.launch {
             try {
-                val prepared = withContext(Dispatchers.IO) {
-                    prepareImageImport(getApplication(), uri, removePrivateMetadata)
-                }
                 val attachment = withContext(Dispatchers.IO) {
-                    engine.importManagedAttachment(
-                        noteId = requestedNoteId,
-                        attachment = AttachmentImport(
-                            displayName = prepared.displayName,
-                            mediaType = prepared.mediaType,
-                            openContent = { prepared.bytes.inputStream() },
-                        ),
-                    )
+                    prepareImageImportFile(getApplication(), uri, removePrivateMetadata).use { prepared ->
+                        ioEngine {
+                            importManagedAttachment(
+                                noteId = requestedNoteId,
+                                attachment = AttachmentImport(
+                                    displayName = prepared.displayName,
+                                    mediaType = prepared.mediaType,
+                                    openContent = { prepared.file.inputStream() },
+                                ),
+                            )
+                        }
+                    }
                 }
                 insertAttachmentReference(requestedNoteId, attachment)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (failure: Exception) {
-                controls.update {
-                    it.copy(
-                        userMessage = when {
-                            failure is ImageImportProblem -> strings.getString(failure.messageRes)
-                            failure.message?.contains(strings.getString(UiR.ui_keep_original)) == true ->
-                                strings.getString(UiR.ui_this_image_format_can_only_be_added_with_keep_original)
-                            else -> strings.getString(UiR.ui_kgs_notes_couldn_t_add_this_image)
-                        },
-                    )
-                }
+            } catch (problem: ImageImportProblem) {
+                controls.update { it.copy(userMessage = strings.getString(problem.messageRes)) }
+            } catch (_: Exception) {
+                controls.update { it.copy(userMessage = strings.getString(UiR.ui_kgs_notes_couldn_t_add_this_image)) }
             } finally {
                 refreshSavingState()
             }
@@ -771,12 +963,22 @@ class NotesViewModel internal constructor(
             // A failed save keeps the reference in the dirty draft with the retry state shown.
             if (inserted || !saved) return
         }
-        val note = engine.note(noteId) ?: return
-        engine.updateContent(noteId, withReference(note.markdown))
-        scheduleSynchronization(noteId)
+        val updated = ioEngine {
+            val note = note(noteId) ?: return@ioEngine false
+            updateContent(noteId, withReference(note.markdown))
+            true
+        }
+        if (updated) scheduleSynchronization(noteId)
     }
 
-    fun openManagedAttachment(id: String) = engine.openManagedAttachment(AttachmentId(id))
+    fun openManagedAttachment(id: String): InputStream? =
+        engineFlow.value?.openManagedAttachment(AttachmentId(id))
+
+    fun openManagedAttachment(noteId: NoteId, id: String): InputStream? =
+        engineFlow.value?.openManagedAttachment(noteId, AttachmentId(id))
+
+    fun managedAttachmentType(noteId: NoteId, id: String): String? =
+        engineFlow.value?.managedAttachmentMediaType(noteId, AttachmentId(id))
 
     /**
      * Copies the open Note, including an unsaved draft, into a new independent Local Note.
@@ -790,7 +992,7 @@ class NotesViewModel internal constructor(
             flushSelectedContent(s)
             val draft = s.note.value?.takeIf { it.id == id && s.contentDirty }?.markdown
             try {
-                engine.copyToLocal(id, draft)
+                ioEngine { copyToLocal(id, draft) }
                 showMessage(UiR.ui_a_copy_was_saved_in_the_local_source)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -804,14 +1006,16 @@ class NotesViewModel internal constructor(
     fun copyPendingNotesToLocal(sourceId: SourceId) {
         viewModelScope.launch {
             listOf(primarySlot, secondarySlot).forEach { flushSelectedContent(it) }
-            val pending = engine.library.value.active.filter { it.sourceId == sourceId && it.syncState in pendingSyncStates }
+            val pending = ioEngine {
+                library.value.active.filter { it.sourceId == sourceId && it.syncState in pendingSyncStates }
+            }
             var copied = 0
             var failed = 0
             for (summary in pending) {
                 val draft = listOf(primarySlot, secondarySlot)
                     .firstOrNull { it.note.value?.id == summary.id && it.contentDirty }?.note?.value?.markdown
                 try {
-                    engine.copyToLocal(summary.id, draft)
+                    ioEngine { copyToLocal(summary.id, draft) }
                     copied++
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -852,10 +1056,12 @@ class NotesViewModel internal constructor(
             val resolver = getApplication<Application>().contentResolver
             try {
                 listOf(primarySlot, secondarySlot).filter { it.note.value?.id == request.noteId }.forEach { flushSelectedContent(it) }
-                val note = engine.note(request.noteId) ?: throw IncompleteExportException("The Note no longer exists")
+                val (note, attachments) = ioEngine {
+                    val loaded = note(request.noteId) ?: throw IncompleteExportException("The Note no longer exists")
+                    loaded to managedAttachments(loaded.id)
+                }
                 val draft = listOf(primarySlot, secondarySlot)
                     .firstOrNull { it.note.value?.id == note.id && it.contentDirty }?.note?.value?.markdown
-                val attachments = engine.managedAttachments(note.id)
                 if (attachments.isNotEmpty() != request.file.archive) {
                     throw IncompleteExportException("Attachments changed while exporting")
                 }
@@ -869,7 +1075,7 @@ class NotesViewModel internal constructor(
                     createdAt = note.createdAt.toString(),
                     updatedAt = note.updatedAt.toString(),
                 )
-                withContext(Dispatchers.IO) {
+                ioEngine {
                     val output = resolver.openOutputStream(destination, "wt")
                         ?: throw IncompleteExportException("The destination couldn't be opened")
                     output.use {
@@ -880,7 +1086,7 @@ class NotesViewModel internal constructor(
                                     displayName = attachment.displayName,
                                     mediaType = attachment.mediaType,
                                     target = attachment.markdownTarget,
-                                    open = { engine.openManagedAttachment(attachment.id) },
+                                    open = { openManagedAttachment(note.id, attachment.id) },
                                 )
                             })
                         } else {
@@ -892,7 +1098,7 @@ class NotesViewModel internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                android.util.Log.w("KgsNotes", "Note export failed", failure)
+                android.util.Log.w("KgsNotes", "export_failed:${failure::class.java.simpleName}")
                 val removed = withContext(NonCancellable + Dispatchers.IO) {
                     runCatching { android.provider.DocumentsContract.deleteDocument(resolver, destination) }.getOrDefault(false)
                 }
@@ -908,7 +1114,7 @@ class NotesViewModel internal constructor(
     fun rescueUnreadableRecord(recordId: String) {
         viewModelScope.launch {
             try {
-                engine.rescueUnreadableRecord(recordId)
+                ioEngine { rescueUnreadableRecord(recordId) }
                 showMessage(UiR.ui_a_copy_was_saved_in_the_local_source)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -922,7 +1128,7 @@ class NotesViewModel internal constructor(
     fun discardUnreadableRecord(recordId: String) {
         viewModelScope.launch {
             try {
-                engine.discardUnreadableRecord(recordId)
+                ioEngine { discardUnreadableRecord(recordId) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -943,9 +1149,7 @@ class NotesViewModel internal constructor(
 
     fun editSourceConnection(id: SourceId) {
         viewModelScope.launch {
-            val account = withContext(Dispatchers.IO) {
-                accountStore.loadAll().firstOrNull { it.profile.id == id }
-            }
+            val account = withContext(Dispatchers.IO) { accountStore.load(id) }
             if (account == null) {
                 controls.update { it.copy(userMessage = strings.getString(UiR.ui_reconnect_this_source_by_adding_its_account_again)) }
                 showSourceConnection()
@@ -1051,8 +1255,8 @@ class NotesViewModel internal constructor(
                 sourcesReady.await()
                 flushSelectedContent()
                 val refreshed = refreshAndRetrySources(awaitWrites = true)
-                val snapshot = engine.library.value
-                val pending = (snapshot.active + snapshot.trash).any {
+                val snapshot = engineFlow.value?.library?.value
+                val pending = snapshot != null && (snapshot.active + snapshot.trash).any {
                     it.sourceId != LocalSourceId && it.syncState in pendingSyncStates
                 }
                 if (!refreshed || pending) controls.update {
@@ -1071,9 +1275,17 @@ class NotesViewModel internal constructor(
     fun startForegroundSourceRefresh() {
         if (foregroundRefreshJob?.isActive == true) return
         foregroundRefreshJob = viewModelScope.launch {
+            sourcesReady.await()
             while (isActive) {
-                refreshAndRetrySources()
-                delay(SOURCE_REFRESH_INTERVAL_MILLIS)
+                if (engineFlow.value?.sources?.value?.none { it.id != LocalSourceId } != false) {
+                    engineSources.first { list -> list.any { it.id != LocalSourceId } }
+                }
+                val refreshed = refreshAndRetrySources()
+                val snapshot = engineFlow.value?.library?.value
+                val hasPending = snapshot != null && (snapshot.active + snapshot.trash).any {
+                    it.sourceId != LocalSourceId && it.syncState in pendingSyncStates
+                }
+                delay(if (!refreshed || hasPending) SOURCE_REFRESH_ACTIVE_INTERVAL_MILLIS else SOURCE_REFRESH_IDLE_INTERVAL_MILLIS)
             }
         }
     }
@@ -1096,18 +1308,30 @@ class NotesViewModel internal constructor(
 
     fun renameSource(id: SourceId, name: String) {
         viewModelScope.launch {
-            runCatching {
-                val profile = accountStore.rename(id, name)
-                val account = accountStore.loadAll().first { it.profile.id == id }
+            try {
+                val (profile, account) = withContext(Dispatchers.IO) {
+                    val renamed = accountStore.rename(id, name)
+                    val loaded = accountStore.load(id)
+                        ?: throw IllegalArgumentException("Source is no longer connected")
+                    renamed to loaded
+                }
                 val source = NextcloudNotesSource(
                     sourceName = profile.name,
                     api = HttpNextcloudNotesApi(account.credentials),
                     sourceId = id,
                 )
                 nextcloudSources[id] = source
-                engine.attachSource(source)
-                runCatching { engine.refreshSources() }
-            }.onFailure { failure ->
+                ioEngine { attachSource(source) }
+                try {
+                    ioEngine { refreshSources() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // Keeping the renamed source attached even if refresh fails transiently.
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
                 controls.update { it.copy(userMessage = sourceFailureMessage(failure, UiR.ui_couldn_t_rename_this_source)) }
             }
         }
@@ -1115,14 +1339,23 @@ class NotesViewModel internal constructor(
 
     fun removeSource(id: SourceId) {
         viewModelScope.launch {
-            runCatching {
+            try {
                 require(id != LocalSourceId)
-                engine.removeSource(id)
-                accountStore.remove(id)
+                val sourceNoteIds = engineFlow.value?.library?.value?.let { snap ->
+                    (snap.active + snap.trash).filter { it.sourceId == id }.map { it.id }
+                }.orEmpty()
+                ioEngine { removeSource(id) }
+                withContext(Dispatchers.IO) { accountStore.remove(id) }
                 nextcloudSources.remove(id)
+                sourceNoteIds.forEach { noteId ->
+                    syncJobs.remove(noteId)?.cancel()
+                    editorPositions.remove(noteId)
+                }
                 if (controls.value.defaultSourceId == id) setDefaultSource(LocalSourceId)
                 controls.update { it.copy(hiddenSourceIds = it.hiddenSourceIds - id) }
-            }.onFailure { failure ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
                 controls.update {
                     it.copy(userMessage = sourceFailureMessage(failure, UiR.ui_couldn_t_remove_this_source))
                 }
@@ -1192,7 +1425,7 @@ class NotesViewModel internal constructor(
         viewModelScope.launch {
             if (!flushSelectedContent(s)) return@launch
             s.persistence.withLock {
-                s.note.value?.id?.let { engine.close(it) }
+                s.note.value?.id?.let { id -> ioEngine { close(id) } }
                 resetSlot(s)
             }
             refreshSavingState()
@@ -1210,7 +1443,7 @@ class NotesViewModel internal constructor(
         viewModelScope.launch {
             if (!flushSelectedContent(s)) return@launch
             try {
-                engine.moveToTrash(id)
+                ioEngine { moveToTrash(id) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1228,8 +1461,11 @@ class NotesViewModel internal constructor(
         val s = slot
         viewModelScope.launch {
             try {
-                engine.restore(id)
-                if (s.note.value?.id == id) s.note.value = engine.openEditingSession(id)
+                ioEngine { restore(id) }
+                if (s.note.value?.id == id) {
+                    val opened = ioEngine { openEditingSession(id) }
+                    if (s.note.value?.id == id) s.note.value = opened
+                }
                 scheduleSynchronization(id)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -1243,7 +1479,7 @@ class NotesViewModel internal constructor(
         val id = selected.value?.id ?: return
         viewModelScope.launch {
             try {
-                engine.deletePermanently(id)
+                ioEngine { deletePermanently(id) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1252,12 +1488,15 @@ class NotesViewModel internal constructor(
                 return@launch
             }
             preferences.edit().remove(previewModeKey(id)).apply()
+            previewModeOverrides.update { it - id }
             closeDeletedNote(id)
         }
     }
 
     /** No page may keep showing, or offer actions for, a permanently deleted Note. */
     private suspend fun closeDeletedNote(id: NoteId) {
+        syncJobs.remove(id)?.cancel()
+        editorPositions.remove(id)
         for (open in listOf(primarySlot, secondarySlot)) {
             if (open.note.value?.id != id) continue
             open.contentSave?.cancel()
@@ -1279,12 +1518,15 @@ class NotesViewModel internal constructor(
                 saveContentLocked(open)
                 saveMetadataLocked(open)
             }
-            val movedId = engine.moveToSource(id, destination)
+            val movedId = ioEngine { moveToSource(id, destination) }
             carryPreviewMode(id, movedId)
             for (open in pages) {
+                if (open.note.value?.id != id) continue
+                val opened = ioEngine {
+                    if (movedId != id) close(id)
+                    openEditingSession(movedId)
+                }
                 val shown = open.note.value?.takeIf { it.id == id } ?: continue
-                if (movedId != id) engine.close(id)
-                val opened = engine.openEditingSession(movedId)
                 if (opened == null) {
                     resetSlot(open)
                     continue
@@ -1309,9 +1551,14 @@ class NotesViewModel internal constructor(
 
     fun renameNote(id: NoteId, title: String) {
         viewModelScope.launch {
-            runCatching { engine.rename(id, title) }
-                .onSuccess { scheduleSynchronization(id) }
-                .onFailure { controls.update { it.copy(userMessage = strings.getString(UiR.ui_kgs_notes_couldn_t_rename_this_note)) } }
+            try {
+                ioEngine { rename(id, title) }
+                scheduleSynchronization(id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                controls.update { it.copy(userMessage = strings.getString(UiR.ui_kgs_notes_couldn_t_rename_this_note)) }
+            }
         }
     }
 
@@ -1321,7 +1568,7 @@ class NotesViewModel internal constructor(
             var readOnlySkipped = 0
             ids.forEach { id ->
                 try {
-                    val note = engine.note(id) ?: return@forEach
+                    val note = ioEngine { note(id) } ?: return@forEach
                     if (note.readOnly && operation in readOnlyBlockedOperations) {
                         readOnlySkipped++
                         return@forEach
@@ -1332,24 +1579,33 @@ class NotesViewModel internal constructor(
                     when (operation) {
                         NoteSelectionOperation.FAVORITE -> {
                             val desiredFavorite = value != "remove"
-                            if (note.favorite != desiredFavorite) engine.toggleFavorite(id)
+                            if (note.favorite != desiredFavorite) ioEngine { toggleFavorite(id) }
                         }
                         NoteSelectionOperation.CATEGORY -> withOpenPagesSaved(id) {
-                            preservingDraftTargets(listOf(id)) { engine.setCategory(id, value) }
+                            preservingDraftTargets(listOf(id)) { ioEngine { setCategory(id, value) } }
                         }
                         NoteSelectionOperation.MOVE -> {
                             val movedId = moveNoteWithOpenPages(id, SourceId(value))
                             if (SourceId(value) != LocalSourceId) scheduleSynchronization(movedId)
                         }
-                        NoteSelectionOperation.TRASH -> withOpenPagesSaved(id) { engine.moveToTrash(id) }
-                        NoteSelectionOperation.RESTORE -> engine.restore(id)
+                        NoteSelectionOperation.TRASH -> withOpenPagesSaved(id) { ioEngine { moveToTrash(id) } }
+                        NoteSelectionOperation.RESTORE -> ioEngine { restore(id) }
                         NoteSelectionOperation.DELETE -> {
-                            engine.deletePermanently(id)
+                            ioEngine { deletePermanently(id) }
                             preferences.edit().remove(previewModeKey(id)).apply()
+                            previewModeOverrides.update { it - id }
                             closeDeletedNote(id)
                         }
                     }
-                    closing?.note?.value = null
+                    if (closing != null) {
+                        closing.persistence.withLock {
+                            if (closing.note.value?.id == id) {
+                                ioEngine { close(id) }
+                                resetSlot(closing)
+                            }
+                        }
+                        refreshSavingState()
+                    }
                     if (operation in setOf(
                             NoteSelectionOperation.FAVORITE,
                             NoteSelectionOperation.CATEGORY,
@@ -1402,7 +1658,7 @@ class NotesViewModel internal constructor(
     }
 
     private suspend fun attachmentTargets(id: NoteId): Map<com.kgs.notes.engine.AttachmentId, String> = try {
-        engine.managedAttachments(id).associate { it.id to it.markdownTarget }
+        ioEngine { managedAttachments(id).associate { it.id to it.markdownTarget } }
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -1420,22 +1676,34 @@ class NotesViewModel internal constructor(
     fun setEditorMode(value: EditorMode) {
         selected.value?.id?.let { id ->
             preferences.edit().putString(previewModeKey(id), value.name).apply()
+            previewModeOverrides.update { it + (id to value) }
         }
         slot.editorMode = value
         controls.update { it.copy(editorMode = value) }
     }
 
-    private fun previewModeFor(id: NoteId, fallback: EditorMode = controls.value.defaultEditorMode): EditorMode = preferences
-        .getString(previewModeKey(id), null)
-        ?.let { stored -> EditorMode.entries.firstOrNull { it.name == stored } }
-        ?: fallback
+    private fun loadPreviewModeOverrides(prefs: SharedPreferences): Map<NoteId, EditorMode> = buildMap {
+        for ((key, raw) in prefs.all) {
+            if (!key.startsWith(PREVIEW_MODE_KEY_PREFIX)) continue
+            val value = raw as? String ?: continue
+            val mode = EditorMode.entries.firstOrNull { it.name == value } ?: continue
+            put(NoteId(key.removePrefix(PREVIEW_MODE_KEY_PREFIX)), mode)
+        }
+    }
+
+    private fun previewModeFor(
+        id: NoteId,
+        fallback: EditorMode = controls.value.defaultEditorMode,
+        overrides: Map<NoteId, EditorMode> = previewModeOverrides.value,
+    ): EditorMode = overrides[id] ?: fallback
 
     private fun previewModeKey(id: NoteId) = "$PREVIEW_MODE_KEY_PREFIX${id.value}"
 
     private fun carryPreviewMode(from: NoteId, to: NoteId) {
         if (from == to) return
-        val mode = preferences.getString(previewModeKey(from), null) ?: return
-        preferences.edit().putString(previewModeKey(to), mode).remove(previewModeKey(from)).apply()
+        val mode = previewModeOverrides.value[from] ?: return
+        preferences.edit().putString(previewModeKey(to), mode.name).remove(previewModeKey(from)).apply()
+        previewModeOverrides.update { (it - from) + (to to mode) }
     }
 
     fun setAttachmentMetadataPreference(value: AttachmentMetadataPreference) {
@@ -1481,7 +1749,7 @@ class NotesViewModel internal constructor(
     fun createCategory(sourceId: SourceId, name: String) {
         viewModelScope.launch {
             try {
-                engine.createCategory(sourceId, name)
+                ioEngine { createCategory(sourceId, name) }
             } catch (cancelled: CancellationException) { throw cancelled
             } catch (_: Exception) {
                 controls.update { it.copy(userMessage = strings.getString(UiR.ui_some_category_changes_couldn_t_be_completed_your_notes_were_kept_you_can_retry)) }
@@ -1505,8 +1773,10 @@ class NotesViewModel internal constructor(
                         saveMetadataLocked(open)
                     }
                     preservingDraftTargets(pages.mapNotNull { it.note.value?.id }) {
-                        if (target == null) engine.deleteCategory(sourceId, category)
-                        else engine.renameCategory(sourceId, category, target)
+                        ioEngine {
+                            if (target == null) deleteCategory(sourceId, category)
+                            else renameCategory(sourceId, category, target)
+                        }
                     }
                 }
                 controls.update { current ->
@@ -1525,11 +1795,15 @@ class NotesViewModel internal constructor(
                 controls.update { it.copy(userMessage = strings.getString(UiR.ui_some_category_changes_couldn_t_be_completed_your_notes_were_kept_you_can_retry)) }
             } finally {
                 for (open in listOf(primarySlot, secondarySlot)) {
-                    open.note.value?.id?.let { id -> open.note.value = engine.note(id)?.withPendingDisplayMetadata(open) }
+                    val openId = open.note.value?.id ?: continue
+                    val reloaded = ioEngine { note(openId) }
+                    if (open.note.value?.id == openId) open.note.value = reloaded?.withPendingDisplayMetadata(open)
                 }
-                (engine.library.value.active + engine.library.value.trash)
-                    .filter { it.sourceId == sourceId && it.syncState == NoteSyncState.SAVED_LOCALLY }
-                    .forEach { scheduleSynchronization(it.id) }
+                engineFlow.value?.library?.value?.let { snapshot ->
+                    (snapshot.active + snapshot.trash)
+                        .filter { it.sourceId == sourceId && it.syncState == NoteSyncState.SAVED_LOCALLY }
+                        .forEach { scheduleSynchronization(it.id) }
+                }
                 controls.update { it.copy(managingCategories = false) }
             }
         }
@@ -1623,12 +1897,14 @@ class NotesViewModel internal constructor(
             s.metadataSave?.cancel()
             s.persistence.withLock {
                 val id = s.note.value?.id ?: return@withLock
+                val stored = ioEngine { note(id) }
+                if (s.note.value?.id != id) return@withLock
                 s.contentDirty = false
                 s.metadataDirty = false
                 s.pendingTitle = null
                 s.pendingCategory = null
                 s.saveFailed = false
-                s.note.value = engine.note(id)
+                s.note.value = stored
             }
             refreshSavingState()
         }
@@ -1640,11 +1916,14 @@ class NotesViewModel internal constructor(
             return
         }
         val current = s.note.value ?: return
-        engine.updateContent(current.id, current.markdown)
+        val saved = ioEngine {
+            updateContent(current.id, current.markdown)
+            note(current.id)
+        }
         val displayed = s.note.value
         if (displayed?.id != current.id) return
         s.contentDirty = displayed.markdown != current.markdown
-        s.note.value = engine.note(current.id)
+        s.note.value = saved
             ?.copy(markdown = if (s.contentDirty) displayed.markdown else current.markdown)
             ?.withPendingDisplayMetadata(s)
         refreshSavingState()
@@ -1669,37 +1948,40 @@ class NotesViewModel internal constructor(
         saveContentLocked(s)
         val title = s.pendingTitle
         val category = s.pendingCategory
-        preservingDraftTargets(listOf(id)) {
-            if (title != null) engine.rename(id, title)
-            if (category != null) engine.setCategory(id, category)
+        val saved = preservingDraftTargets(listOf(id)) {
+            ioEngine {
+                if (title != null) rename(id, title)
+                if (category != null) setCategory(id, category)
+                note(id)
+            }
         }
         if (s.pendingTitle == title) s.pendingTitle = null
         if (s.pendingCategory == category) s.pendingCategory = null
         s.metadataDirty = s.pendingTitle != null || s.pendingCategory != null
-        if (s.note.value?.id == id) s.note.value = engine.note(id)?.withPendingDisplayMetadata(s)
+        if (s.note.value?.id == id) s.note.value = saved?.withPendingDisplayMetadata(s)
         refreshSavingState()
         scheduleSynchronization(id)
     }
 
     private fun scheduleSynchronization(id: NoteId): Job? {
-        val snapshot = engine.library.value
+        val snapshot = engineFlow.value?.library?.value ?: return null
         val note = (snapshot.active + snapshot.trash).firstOrNull { it.id == id }
         if (note?.sourceId == null || note.sourceId == LocalSourceId) return null
         // An issued create must finish and retain its remote identity. Subsequent
         // edits are picked up by this job after the current request completes.
         syncJobs[id]?.takeIf { it.isActive }?.let { return it }
-        return viewModelScope.launch {
+        val job = viewModelScope.launch {
             while (isActive) {
-                val before = engine.note(id) ?: break
+                val before = ioEngine { note(id) } ?: break
                 try {
-                    engine.synchronize(id)
+                    ioEngine { synchronize(id) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     // The pending change stays saved locally; refresh retries it later.
                     break
                 }
-                val after = engine.note(id) ?: break
+                val after = ioEngine { note(id) } ?: break
                 for (open in listOf(primarySlot, secondarySlot)) {
                     if (open.note.value?.id == id) open.note.value = after.withPendingDisplayMetadata(open)
                 }
@@ -1707,12 +1989,19 @@ class NotesViewModel internal constructor(
                 // Continue when an edit arrived while the preceding upload ran.
                 if (after.syncState != NoteSyncState.SAVED_LOCALLY || after == before) break
             }
-        }.also { syncJobs[id] = it }
+        }
+        if (job.isActive) {
+            syncJobs[id] = job
+            job.invokeOnCompletion {
+                if (syncJobs[id] === job) syncJobs.remove(id)
+            }
+        }
+        return job
     }
 
     private suspend fun refreshAndRetrySources(awaitWrites: Boolean = false): Boolean {
         val refreshed = try {
-            engine.refreshSources()
+            ioEngine { refreshSources() }
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -1720,7 +2009,7 @@ class NotesViewModel internal constructor(
             // Durable pending changes can still be retried on connected Sources.
             false
         }
-        val snapshot = engine.library.value
+        val snapshot = engineFlow.value?.library?.value ?: return refreshed
         val jobs = (snapshot.active + snapshot.trash)
             .filter { it.sourceId != LocalSourceId && it.syncState == NoteSyncState.SAVED_LOCALLY }
             .mapNotNull { scheduleSynchronization(it.id) }
@@ -1733,7 +2022,7 @@ class NotesViewModel internal constructor(
         accounts.forEach { account ->
             val source = account.toSource()
             nextcloudSources[source.descriptor.id] = source
-            engine.attachSource(source)
+            ioEngine { attachSource(source) }
         }
         if (accounts.isNotEmpty()) {
             refreshAndRetrySources()
@@ -1773,7 +2062,7 @@ class NotesViewModel internal constructor(
         applyPreferredNoteFormat(listOf(source))
         withContext(Dispatchers.IO) { accountStore.save(profile.name, credentials) }
         nextcloudSources[profile.id] = source
-        engine.attachSource(source)
+        ioEngine { attachSource(source) }
         refreshAndRetrySources()
         controls.update { current ->
             current.copy(
@@ -1865,14 +2154,14 @@ class NotesViewModel internal constructor(
 
     private suspend fun refreshSearchIndex(library: LibrarySnapshot) {
         val notes = library.active + library.trash
-        val indexed = withContext(Dispatchers.IO) {
-            val previous = searchIndex.value
+        val previous = searchIndex.value
+        val indexed = ioEngine {
             notes.associate { summary ->
                 val cached = previous[summary.id]
                 summary.id to if (cached != null && cached.updatedAt == summary.updatedAt && cached.syncState == summary.syncState) {
                     cached
                 } else {
-                    val body = try { engine.note(summary.id)?.markdown } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                    val body = try { note(summary.id)?.markdown } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
                     IndexedBody(summary.updatedAt, summary.syncState, normalizeForSearch(body ?: summary.previewMarkdown))
                 }
             }
@@ -1916,8 +2205,48 @@ class NotesViewModel internal constructor(
         const val METADATA_SAVE_DELAY_MILLIS = 300L
         const val LOGIN_POLL_INTERVAL_MILLIS = 1_000L
         const val LOGIN_POLL_ATTEMPTS = 1_200
-        const val SOURCE_REFRESH_INTERVAL_MILLIS = 5_000L
+        const val SOURCE_REFRESH_ACTIVE_INTERVAL_MILLIS = 15_000L
+        const val SOURCE_REFRESH_IDLE_INTERVAL_MILLIS = 60_000L
+        const val MAX_EDITOR_POSITIONS = 100
     }
+
+    private data class LibraryControlsSlice(
+        val destination: LibraryDestination,
+        val filter: LibraryFilter,
+        val libraryCategory: String?,
+        val hiddenSourceIds: Set<SourceId>,
+        val query: String,
+        val sort: LibrarySort,
+        val ascending: Boolean,
+        val groupByDate: Boolean,
+        val localeTag: String,
+        val defaultEditorMode: EditorMode,
+    ) {
+        fun comparator(): Comparator<NoteSummary> {
+            val base = when (sort) {
+                LibrarySort.LAST_EDITED -> compareBy(NoteSummary::updatedAt)
+                LibrarySort.LAST_CREATED -> compareBy(NoteSummary::createdAt)
+                LibrarySort.ALPHABETICAL -> titleComparator(groupByDate, java.util.Locale.forLanguageTag(localeTag))
+            }
+            return if (ascending) base else base.reversed()
+        }
+    }
+
+    private data class LibraryInputs(
+        val library: LibrarySnapshot,
+        val sources: List<SourceDescriptor>,
+        val controls: LibraryControlsSlice,
+        val previewModeOverrides: Map<NoteId, EditorMode>,
+    )
+
+    private data class LibraryProjection(
+        val notes: List<NoteSummary>,
+        val categories: List<String>,
+        val managedCategories: List<ManagedCategory>,
+        val sources: List<SourceChoice>,
+        val pendingSyncCount: Int,
+        val previewModes: Map<NoteId, EditorMode>,
+    )
 
     private data class UiControls(
         val filter: LibraryFilter = LibraryFilter.ALL,
@@ -1948,31 +2277,9 @@ class NotesViewModel internal constructor(
         val splitFraction: Float = DefaultSplitFraction,
         val failedPanes: Set<NotePane> = emptySet(),
         val exportRequest: NoteExportRequest? = null,
-    ) {
-        fun comparator(): Comparator<NoteSummary> {
-            val base = when (sort) {
-                LibrarySort.LAST_EDITED -> compareBy(NoteSummary::updatedAt)
-                LibrarySort.LAST_CREATED -> compareBy(NoteSummary::createdAt)
-                LibrarySort.ALPHABETICAL -> titleComparator(groupByDate, java.util.Locale.forLanguageTag(localeTag))
-            }
-            return if (ascending) base else base.reversed()
-        }
-    }
+    )
 
     private data class IndexedBody(val updatedAt: java.time.Instant, val syncState: NoteSyncState, val text: String)
-
-    private val readOnlyBlockedOperations = setOf(
-        NoteSelectionOperation.CATEGORY,
-        NoteSelectionOperation.MOVE,
-        NoteSelectionOperation.TRASH,
-        NoteSelectionOperation.DELETE,
-    )
-
-    private val pendingSyncStates = setOf(
-        NoteSyncState.SAVED_LOCALLY,
-        NoteSyncState.SYNCING,
-        NoteSyncState.NEEDS_ATTENTION,
-    )
 }
 
 /**

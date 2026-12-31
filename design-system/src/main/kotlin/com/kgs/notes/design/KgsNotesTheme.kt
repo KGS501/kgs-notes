@@ -16,6 +16,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
@@ -150,8 +151,9 @@ fun notesColorScheme(theme: NotesTheme, darkTheme: Boolean): ColorScheme = when 
 
 @Composable
 private fun animateScheme(target: ColorScheme): ColorScheme {
-    @Composable fun color(value: Color) = animateColorAsState(value,
-        LocalKgsMotion.current.defaultEffectsSpec(), label = "Theme color").value
+    val motion = LocalKgsMotion.current
+    val spec = remember(motion) { motion.defaultEffectsSpec<Color>() }
+    @Composable fun color(value: Color) = animateColorAsState(value, spec, label = "Theme color").value
     return target.copy(
         primary = color(target.primary),
         onPrimary = color(target.onPrimary),
@@ -249,7 +251,9 @@ fun <T> KgsMotion.slowEffectsSpec(visibilityThreshold: T? = null): SpringSpec<T>
     visibilityThreshold = visibilityThreshold,
 )
 
-val LocalKgsMotion = staticCompositionLocalOf { KgsMotion() }
+private val DefaultKgsMotion = KgsMotion()
+
+val LocalKgsMotion = staticCompositionLocalOf { DefaultKgsMotion }
 
 private val KgsTypography = Typography(
     displaySmall = TextStyle(
@@ -318,7 +322,9 @@ fun KgsNotesTheme(
     theme: NotesTheme = NotesTheme.KGS_NOTES,
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalKgsMotion provides KgsMotion()) {
+    CompositionLocalProvider(LocalKgsMotion provides DefaultKgsMotion) {
+        val motion = LocalKgsMotion.current
+        val spec = remember(motion) { motion.defaultEffectsSpec<Color>() }
         val targetColors = notesColorScheme(theme, darkTheme)
         val colors = animateScheme(targetColors)
         val targetAccents = if (theme == NotesTheme.KGS_NOTES) YellowAccents.copy(
@@ -331,7 +337,7 @@ fun KgsNotesTheme(
             fabContent = if (darkTheme) targetColors.onPrimary else Color.White,
         )
         @Composable fun accent(value: Color) = animateColorAsState(
-            value, LocalKgsMotion.current.defaultEffectsSpec(), label = "Brand accent",
+            value, spec, label = "Brand accent",
         ).value
         val accents = KgsAccentColors(
             focus = accent(targetAccents.focus),

@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assets, renderer, scriptPath } from './renderer.mjs'
 
 // Published advisories: GHSA-cp6q-959q-f8rh (@tiptap/core < 3.30.4),
@@ -17,7 +19,22 @@ const newer = (version, minimum) => {
 }
 
 const lock = readFileSync(new URL('../pnpm-lock.yaml', import.meta.url), 'utf8')
-const map = JSON.parse(readFileSync(new URL(`${scriptPath}.map`, assets), 'utf8'))
+const map = JSON.parse(readFileSync(new URL(`../dist/sourcemaps/${basename(scriptPath)}.map`, import.meta.url), 'utf8'))
+
+test('shipped Android editor assets contain no sourcemaps or sourceMappingURL references', () => {
+  const foundMaps = []
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.name.endsWith('.map')) foundMaps.push(full)
+    }
+  }
+  walk(fileURLToPath(assets))
+  assert.deepEqual(foundMaps, [])
+  const shipped = readFileSync(new URL(scriptPath, assets), 'utf8')
+  assert.equal(shipped.includes('sourceMappingURL'), false)
+})
 
 test('the lockfile resolves only patched versions of the advised packages', () => {
   for (const [name, minimum] of Object.entries(FIXED)) {

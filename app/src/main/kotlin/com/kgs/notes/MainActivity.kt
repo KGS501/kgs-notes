@@ -24,7 +24,8 @@ class MainActivity : AppCompatActivity() {
     private val notesViewModel: NotesViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        installSplashScreen()
+        val splash = installSplashScreen()
+        splash.setKeepOnScreenCondition { !notesViewModel.isReady.value }
         // Before Android 11 the keyboard's height is only reported to windows that ask to be
         // resized. The window stays edge to edge; the layout moves its content by those insets.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
@@ -36,8 +37,8 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState == null) openExternalIntent(intent)
         RichEditorStartup.prepare(applicationContext)
         setContent {
-            val state by notesViewModel.state.collectAsState()
-            val dark = state.darkMode.isDark()
+            val appearance by notesViewModel.appearance.collectAsState()
+            val dark = appearance.darkMode.isDark()
             DisposableEffect(dark) {
                 // Bar icons follow the app's dark mode, which may differ from the system's.
                 enableEdgeToEdge(

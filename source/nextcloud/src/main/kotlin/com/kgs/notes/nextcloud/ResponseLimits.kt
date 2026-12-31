@@ -22,15 +22,29 @@ internal object ResponseLimits {
 
 private const val READ_STEP = 8L * 1024
 
+internal data class BoundedBody(
+    val text: String,
+    val byteCount: Long,
+)
+
 /** Reads at most [limit] decompressed bytes as text; one byte more fails the request. */
-internal fun ResponseBody.boundedString(limit: Long): String {
-    if (contentLength() > limit) throw NextcloudConnectionException(NextcloudConnectionFailure.INVALID_RESPONSE)
+internal fun ResponseBody.boundedBody(limit: Long): BoundedBody {
+    if (limit < 0L || contentLength() > limit) {
+        throw NextcloudConnectionException(NextcloudConnectionFailure.INVALID_RESPONSE)
+    }
     val source = source()
     val buffer = Buffer()
     while (true) {
         val read = source.read(buffer, READ_STEP)
         if (read == -1L) break
-        if (buffer.size > limit) throw NextcloudConnectionException(NextcloudConnectionFailure.INVALID_RESPONSE)
+        if (buffer.size > limit) {
+            throw NextcloudConnectionException(NextcloudConnectionFailure.INVALID_RESPONSE)
+        }
     }
-    return buffer.readString(contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8)
+    val byteCount = buffer.size
+    val text = buffer.readString(contentType()?.charset(Charsets.UTF_8) ?: Charsets.UTF_8)
+    return BoundedBody(text = text, byteCount = byteCount)
 }
+
+/** Reads at most [limit] decompressed bytes as text; one byte more fails the request. */
+internal fun ResponseBody.boundedString(limit: Long): String = boundedBody(limit).text

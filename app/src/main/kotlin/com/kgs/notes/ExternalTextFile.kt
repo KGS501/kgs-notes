@@ -10,18 +10,25 @@ import android.os.Process
 import android.provider.OpenableColumns
 import android.provider.DocumentsContract
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.util.Locale
+
+internal fun isExternalFileIntentAllowed(action: String?, scheme: String?, flags: Int): Boolean {
+    if (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
+    if (action != Intent.ACTION_VIEW && action != Intent.ACTION_EDIT) return false
+    // Never let an exported Activity read its own private files through a file:// intent.
+    return scheme == "content"
+}
 
 /** Android's file grant is the authority; a filename is never resolved to a filesystem path. */
 internal data class ExternalFileRequest(val uri: Uri, val mimeType: String?, val flags: Int) {
     companion object {
         fun from(intent: Intent): ExternalFileRequest? {
-            if (intent.action != Intent.ACTION_VIEW && intent.action != Intent.ACTION_EDIT) return null
             val uri = intent.data ?: return null
-            // Never let an exported Activity read its own private files through a file:// intent.
-            if (uri.scheme != "content") return null
+            if (!isExternalFileIntentAllowed(intent.action, uri.scheme, intent.flags)) return null
             return ExternalFileRequest(uri, intent.type, intent.flags)
         }
     }
@@ -39,6 +46,22 @@ internal fun providerHoldsOwnContents(actual: ByteArray, expected: ByteArray, in
         actual.size <= attempt.size && actual.indices.all { actual[it] == attempt[it] }
     }
 
+/** Compares a stream against [expected] in bounded chunks without copying the full stream to heap. */
+internal fun streamMatchesBytes(input: InputStream, expected: ByteArray): Boolean {
+    val buffer = ByteArray(8192)
+    var offset = 0
+    while (true) {
+        val count = input.read(buffer)
+        if (count < 0) return offset == expected.size
+        if (count == 0) continue
+        if (offset + count > expected.size) return false
+        for (i in 0 until count) {
+            if (buffer[i] != expected[offset + i]) return false
+        }
+        offset += count
+    }
+}
+
 /** Encoding and line endings belong to the original file, not the Markdown renderer. */
 internal data class ExternalTextFormat(
     val charsetName: String,
@@ -49,9 +72,17 @@ internal data class ExternalTextFormat(
         val encoder = Charset.forName(charsetName).newEncoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
-        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
-        val buffer = encoder.encode(java.nio.CharBuffer.wrap(normalized.replace("\n", lineEnding)))
-        return bom + ByteArray(buffer.remaining()).also { buffer.get(it) }
+        val formatted = if (lineEnding == "\n" && '\r' !in text) {
+            text
+        } else {
+            val normalized = if ('\r' in text) text.replace("\r\n", "\n").replace('\r', '\n') else text
+            if (lineEnding == "\n") normalized else normalized.replace("\n", lineEnding)
+        }
+        val buffer = encoder.encode(java.nio.CharBuffer.wrap(formatted))
+        val encoded = ByteArray(bom.size + buffer.remaining())
+        bom.copyInto(encoded)
+        buffer.get(encoded, bom.size, buffer.remaining())
+        return encoded
     }
 
     companion object {
@@ -71,13 +102,15 @@ internal data class ExternalTextFormat(
                 throw ExternalFileProblem(UiR.ui_this_file_isn_t_utf_8_or_unicode_text_its_contents_were_left_unchanged)
             }
             if ('\u0000' in text) throw ExternalFileProblem(UiR.ui_this_file_doesn_t_contain_supported_text)
+            val hasCr = '\r' in text
             val lineEnding = when {
+                !hasCr -> "\n"
                 "\r\n" in text -> "\r\n"
-                '\r' in text && '\n' !in text -> "\r"
+                '\n' !in text -> "\r"
                 else -> "\n"
             }
-            return text.replace("\r\n", "\n").replace('\r', '\n') to
-                ExternalTextFormat(charset, bytes.copyOfRange(0, prefix), lineEnding)
+            val normalized = if (hasCr) text.replace("\r\n", "\n").replace('\r', '\n') else text
+            return normalized to ExternalTextFormat(charset, bytes.copyOfRange(0, prefix), lineEnding)
         }
 
         private fun ByteArray.startsWithBytes(vararg values: Int): Boolean =
@@ -119,8 +152,8 @@ internal class ExternalTextFiles(private val context: Context) {
         })?.substringAfterLast('/')?.substringAfterLast('\\')
             ?.takeIf { it.isNotBlank() }
         val mime = (request.mimeType ?: runCatching { resolver.getType(request.uri) }.getOrNull())
-            ?.substringBefore(';')?.lowercase()
-        val extension = name?.substringAfterLast('.', "")?.lowercase()
+            ?.substringBefore(';')?.lowercase(Locale.ROOT)
+        val extension = name?.substringAfterLast('.', "")?.lowercase(Locale.ROOT)
         val namedText = extension == "md" || extension == "txt"
         val knownText = mime in setOf("text/plain", "text/markdown", "text/x-markdown", "application/markdown", "application/x-markdown")
         if (!namedText && !knownText) {
@@ -177,6 +210,10 @@ internal class ExternalTextFiles(private val context: Context) {
         result.toByteArray()
     } ?: throw ExternalFileProblem(UiR.ui_the_file_app_couldn_t_open_this_file_try_opening_it_again)
 
+    private fun matchesContent(uri: Uri, expected: ByteArray): Boolean =
+        resolver.openInputStream(uri)?.use { streamMatchesBytes(it, expected) }
+            ?: throw ExternalFileProblem(UiR.ui_the_file_app_couldn_t_open_this_file_try_opening_it_again)
+
     /**
      * Replaces the provider's contents only while they are still the ones this session left
      * there. A failure after the provider may have truncated is reported as uncertain, so the
@@ -191,13 +228,13 @@ internal class ExternalTextFiles(private val context: Context) {
             // 'w' is provider-dependent; 'wt' explicitly truncates when replacing a longer file.
             resolver.openOutputStream(uri, "wt")?.use { it.write(bytes) }
                 ?: throw ExternalFileProblem(UiR.ui_the_file_app_couldn_t_save_this_file_your_edits_are_kept_here)
-            if (!read(uri).contentEquals(bytes)) {
+            if (!matchesContent(uri, bytes)) {
                 throw ExternalFileProblem(UiR.ui_the_file_app_didn_t_confirm_the_saved_contents_your_edits_are_kept_here_save_a_copy_t)
             }
         } catch (failure: Exception) {
-            val after = runCatching { read(uri) }.getOrNull()
+            val unchanged = runCatching { matchesContent(uri, current) }.getOrDefault(false)
             // Only an unchanged readback proves the provider still holds what it held before.
-            if (after == null || !after.contentEquals(current)) throw UncertainExternalWrite(bytes, failure)
+            if (!unchanged) throw UncertainExternalWrite(bytes, failure)
             throw failure
         }
     }

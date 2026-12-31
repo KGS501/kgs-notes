@@ -42,6 +42,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -191,8 +192,9 @@ fun KgsExpandableSheetPanel(state: KgsSheetExpansion, content: @Composable () ->
             state.reveal.animateTo(if (state.expanded && state.available) 1f else 0f, tween(300, easing = motion.standard))
         }
     }
+    val hidden by remember(state) { derivedStateOf { state.fraction <= .001f } }
     Box(Modifier.clipToBounds()
-        .then(if (state.fraction <= .001f) Modifier.clearAndSetSemantics {} else Modifier)
+        .then(if (hidden) Modifier.clearAndSetSemantics {} else Modifier)
         .layout { measurable, constraints ->
             val panel = measurable.measure(constraints)
             state.panelHeight = panel.height.toFloat().coerceAtLeast(1f)

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,21 +31,27 @@ internal fun SidebarLogo() {
         LocalKgsMotion.current.defaultEffectsSpec(), label = "Sidebar logo lettering",
     ).value
     // Recolor black lettering while retaining the supplied yellow artwork and alpha.
-    val r = lettering.red
-    val g = lettering.green
-    val b = lettering.blue
-    val colors = ColorMatrix(floatArrayOf(
-        1f - r, 0f, 0f, 0f, 255f * r,
-        -g, 1f, 0f, 0f, 255f * g,
-        -b, 0f, 1f, 0f, 255f * b,
-        0f, 0f, 0f, 1f, 0f,
-    ))
+    val colorFilter = remember(lettering) {
+        val r = lettering.red
+        val g = lettering.green
+        val b = lettering.blue
+        ColorFilter.colorMatrix(
+            ColorMatrix(
+                floatArrayOf(
+                    1f - r, 0f, 0f, 0f, 255f * r,
+                    -g, 1f, 0f, 0f, 255f * g,
+                    -b, 0f, 1f, 0f, 255f * b,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            ),
+        )
+    }
     Box(Modifier.fillMaxWidth().testTag("sidebar-branding"), contentAlignment = Alignment.Center) {
         Image(
             painterResource(R.drawable.kgs_logo_text),
             contentDescription = strings.getString(UiR.ui_kgs_notes_logo),
             modifier = Modifier.width(72.dp),
-            colorFilter = ColorFilter.colorMatrix(colors),
+            colorFilter = colorFilter,
         )
     }
 }

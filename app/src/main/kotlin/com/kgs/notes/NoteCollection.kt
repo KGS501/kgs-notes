@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -41,7 +42,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -56,6 +60,8 @@ import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.semantics.verticalScrollAxisRange
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -67,6 +73,7 @@ import com.kgs.notes.engine.NoteSyncState
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -89,18 +96,30 @@ internal fun NoteCollection(
     ascending: Boolean = false,
     dateByCreated: Boolean = false,
     onScroll: () -> Unit = {},
-    item: @Composable (NoteSummary, Modifier) -> Unit,
+    item: @Composable (
+        note: NoteSummary,
+        preview: AnnotatedString,
+        today: LocalDate,
+        zone: ZoneId,
+        timeFormat: java.text.DateFormat,
+        dateFormat: java.text.DateFormat,
+        modifier: Modifier,
+    ) -> Unit,
 ) {
     val strings = androidx.compose.ui.platform.LocalResources.current
+    val context = LocalContext.current
+    val locale = LocalConfiguration.current.locales[0]
 
     var today by remember { mutableStateOf(LocalDate.now()) }
     var zone by remember { mutableStateOf(ZoneId.systemDefault()) }
+    var formatGeneration by remember { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 zone = ZoneId.systemDefault()
                 today = LocalDate.now(zone)
+                formatGeneration++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -113,19 +132,28 @@ internal fun NoteCollection(
             delay(Duration.between(now, today.plusDays(1).atStartOfDay(zone)).toMillis().coerceAtLeast(1L))
         }
     }
+    val timeFormat = remember(context, locale, zone, formatGeneration) {
+        android.text.format.DateFormat.getTimeFormat(context)
+    }
+    val dateFormat = remember(context, locale, zone, formatGeneration) {
+        android.text.format.DateFormat.getDateFormat(context)
+    }
     val density = LocalDensity.current
-    val textMeasurer = rememberTextMeasurer(cacheSize = 128)
+    val textMeasurer = rememberTextMeasurer(cacheSize = 256)
     val typography = MaterialTheme.typography
     val linkColor = MaterialTheme.colorScheme.primary
     val imageLabel = strings.getString(UiR.ui_image)
+    val singleLineTitleHeight = remember(density, typography) {
+        textMeasurer.measure("Ag", typography.titleMedium, maxLines = 1, softWrap = false).size.height
+    }
     // Parse Markdown once per content change, independently of pane width.
-    val previewCache = remember { mutableMapOf<NoteId, Pair<List<Any>, androidx.compose.ui.text.AnnotatedString>>() }
+    val previewCache = remember { mutableMapOf<NoteId, Pair<PreviewKey, AnnotatedString>>() }
     val previews = remember(notes, previewModes, linkColor, imageLabel) {
         previewCache.keys.retainAll(notes.mapTo(hashSetOf()) { it.id })
         notes.associate { note ->
             val markdown = note.previewMarkdown.ifBlank { note.snippet }
             val mode = previewModes[note.id] ?: EditorMode.RICH
-            val key = listOf(markdown, mode, linkColor, imageLabel)
+            val key = PreviewKey(markdown, mode, linkColor, imageLabel)
             val preview = previewCache[note.id]?.takeIf { it.first == key }?.second
                 ?: noteCardPreview(markdown, mode, linkColor, imageLabel).also { previewCache[note.id] = key to it }
             note.id to preview
@@ -146,34 +174,52 @@ internal fun NoteCollection(
         val columns = maxOf(2, (width + gap) / (with(density) { MinCardWidth.roundToPx() } + gap))
         val cardWidth = ((width - gap * (columns - 1)) / columns).coerceAtLeast(1)
         val padding = with(density) { 34.dp.roundToPx() }
-        val cache = remember(width, density, typography, linkColor) {
-            mutableMapOf<NoteId, Pair<List<Any>, Pair<Int, Int>>>()
+        val chrome = with(density) {
+            13.dp.roundToPx() + NoteCardTitleGap.roundToPx() + singleLineTitleHeight + NoteCardFooterHeight.roundToPx()
         }
-        val heights = remember(notes, previewModes, previews, width, density, typography, linkColor) {
-            cache.keys.retainAll(notes.map { it.id }.toSet())
+        val listContentWidth = (width - padding).coerceAtLeast(1)
+        val cardContentWidth = (cardWidth - padding).coerceAtLeast(1)
+        val cardHeightCap = max((cardWidth * 1.85f).roundToInt(), chrome)
+        val heightCache = remember(density, typography, linkColor) {
+            mutableMapOf<NoteId, CachedNoteHeights>()
+        }
+        val heights = remember(notes, previewModes, previews, width, cardWidth, density, typography, linkColor, imageLabel) {
+            heightCache.keys.retainAll(notes.mapTo(hashSetOf()) { it.id })
+            fun measureBody(preview: AnnotatedString, contentWidth: Int, maxLines: Int): MeasuredBody {
+                if (preview.isEmpty()) return MeasuredBody(contentWidth, 0, 0, 0f, false)
+                val result = textMeasurer.measure(
+                    preview,
+                    typography.bodyMedium,
+                    maxLines = maxLines,
+                    constraints = Constraints(maxWidth = contentWidth),
+                )
+                return MeasuredBody(
+                    measuredWidth = contentWidth,
+                    height = result.size.height,
+                    lineCount = result.lineCount,
+                    maxLineWidth = result.maxLineWidth(),
+                    hasVisualOverflow = result.hasVisualOverflow,
+                )
+            }
             notes.map { note ->
-                val pending = note.needsSyncNotice
+                val markdown = note.previewMarkdown.ifBlank { note.snippet }
                 val mode = previewModes[note.id] ?: EditorMode.RICH
-                val key = listOf(note.title, note.previewMarkdown, note.snippet, mode, pending, imageLabel)
-                cache[note.id]?.takeIf { it.first == key }?.let { return@map it.second }
+                val key = HeightKey(markdown, mode, imageLabel)
+                val existing = heightCache[note.id]?.takeIf { it.key == key }
                 val preview = previews.getValue(note.id)
-                fun height(itemWidth: Int, cards: Boolean): Int {
-                    val contentWidth = (itemWidth - padding).coerceAtLeast(1)
-                    val title = textMeasurer.measure(note.title, typography.titleMedium,
-                        maxLines = 1, softWrap = false,
-                        constraints = Constraints(maxWidth = (itemWidth - with(density) { 17.dp.roundToPx() }).coerceAtLeast(1)))
-                    val body = if (preview.isEmpty()) 0 else textMeasurer.measure(preview, typography.bodyMedium,
-                        maxLines = if (cards) 14 else 2, constraints = Constraints(maxWidth = contentWidth)).size.height
-                    val chrome = with(density) {
-                        13.dp.roundToPx() + NoteCardTitleGap.roundToPx() + title.size.height + NoteCardFooterHeight.roundToPx()
-                    }
-                    return if (cards) min(chrome + body, max((itemWidth * 1.85f).roundToInt(), chrome)) else chrome + body
+                val listBody = existing?.listBody?.takeIf { it.validFor(listContentWidth, 2) }
+                    ?: measureBody(preview, listContentWidth, 2)
+                val cardBody = existing?.cardBody?.takeIf { it.validFor(cardContentWidth, 14) }
+                    ?: measureBody(preview, cardContentWidth, 14)
+                if (existing == null || listBody !== existing.listBody || cardBody !== existing.cardBody) {
+                    heightCache[note.id] = CachedNoteHeights(key, listBody, cardBody)
                 }
-                (height(width, false) to height(cardWidth, true)).also { cache[note.id] = key to it }
+                val listHeight = chrome + listBody.height
+                val cardHeight = min(chrome + cardBody.height, cardHeightCap)
+                listHeight to cardHeight
             }
         }
-        val locale = androidx.compose.ui.platform.LocalConfiguration.current.locales[0]
-        val targets = remember(notes, heights, width, cardWidth, columns, gap, groupByDate, alphabetical, ascending, dateByCreated, today, zone, density, typography, locale) {
+        val targets = remember(notes, previews, heights, width, cardWidth, columns, gap, groupByDate, alphabetical, ascending, dateByCreated, today, zone, density, typography, locale) {
             val result = mutableListOf<CollectionTarget>()
             val topInset = with(density) { 14.dp.toPx() }
             var listTop = topInset
@@ -221,7 +267,7 @@ internal fun NoteCollection(
                     val headingTextHeight = textMeasurer.measure(heading, typography.titleLarge,
                         constraints = Constraints(maxWidth = width.coerceAtLeast(1))).size.height
                     val headingHeight = headingTextHeight + with(density) { 4.dp.toPx() }
-                    result += CollectionTarget("heading:$heading", null, heading,
+                    result += CollectionTarget("heading:$heading", null, EmptyPreview, heading,
                         CardBounds(0f, listTop, width.toFloat(), headingHeight),
                         CardBounds(0f, cardTop, width.toFloat(), headingHeight))
                     listTop += headingHeight + with(density) { 4.dp.toPx() }
@@ -231,7 +277,7 @@ internal fun NoteCollection(
                 group.forEachIndexed { index, note ->
                     val (listHeight, cardHeight) = heightsById.getValue(note.id)
                     val lane = index % columns
-                    result += CollectionTarget(note.id.value, note, null,
+                    result += CollectionTarget(note.id.value, note, previews.getValue(note.id), null,
                         CardBounds(0f, listTop, width.toFloat(), listHeight.toFloat()),
                         CardBounds((lane * (cardWidth + gap)).toFloat(), lanes[lane], cardWidth.toFloat(), cardHeight.toFloat()))
                     listTop += listHeight + gap
@@ -323,21 +369,43 @@ internal fun NoteCollection(
                 if (consumed != 0f) notifyScroll.value()
             }
         }
-        val indices = entries.mapIndexed { index, card -> card.target.key to index }.toMap()
-        val provider = object : LazyLayoutItemProvider {
-            override val itemCount = entries.size
-            override fun getKey(index: Int): Any = entries[index].target.key
-            override fun getIndex(key: Any): Int = indices[key] ?: -1
-            @Composable
-            override fun Item(index: Int, key: Any) {
-                val card = entries[index]
-                val itemModifier = Modifier.graphicsLayer { alpha = card.opacity(opacityProgress.floatValue) }
-                    .semantics { traversalIndex = index.toFloat() }
-                val note = card.target.note
-                if (note != null) item(note, itemModifier)
-                else Text(card.target.heading.orEmpty(), style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = itemModifier.semantics { heading() }.testTag("notes-section-${card.target.heading}"))
+        val indices = remember(entries) {
+            entries.mapIndexed { index, card -> card.target.key to index }.toMap()
+        }
+        val entriesState = rememberUpdatedState(entries)
+        val indicesState = rememberUpdatedState(indices)
+        val todayState = rememberUpdatedState(today)
+        val zoneState = rememberUpdatedState(zone)
+        val timeFormatState = rememberUpdatedState(timeFormat)
+        val dateFormatState = rememberUpdatedState(dateFormat)
+        val latestItem = rememberUpdatedState(item)
+        val provider = remember {
+            object : LazyLayoutItemProvider {
+                override val itemCount: Int get() = entriesState.value.size
+                override fun getKey(index: Int): Any = entriesState.value[index].target.key
+                override fun getIndex(key: Any): Int = indicesState.value[key] ?: -1
+                @Composable
+                override fun Item(index: Int, key: Any) {
+                    val card = entriesState.value.getOrNull(index) ?: return
+                    val itemModifier = Modifier.graphicsLayer { alpha = card.opacity(opacityProgress.floatValue) }
+                        .semantics { traversalIndex = index.toFloat() }
+                    val note = card.target.note
+                    if (note != null) {
+                        latestItem.value(
+                            note,
+                            card.target.preview,
+                            todayState.value,
+                            zoneState.value,
+                            timeFormatState.value,
+                            dateFormatState.value,
+                            itemModifier,
+                        )
+                    } else {
+                        Text(card.target.heading.orEmpty(), style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = itemModifier.semantics { heading() }.testTag("notes-section-${card.target.heading}"))
+                    }
+                }
             }
         }
         LazyLayout(
@@ -347,17 +415,21 @@ internal fun NoteCollection(
                 .scrollable(scrolling, Orientation.Vertical, reverseDirection = true)
                 .semantics {
                     isTraversalGroup = true
-                    collectionInfo = if (view == LibraryView.CARDS) CollectionInfo((notes.size + 1) / 2, 2) else CollectionInfo(notes.size, 1)
+                    collectionInfo = if (view == LibraryView.CARDS) {
+                        CollectionInfo((notes.size + columns - 1) / columns, columns)
+                    } else {
+                        CollectionInfo(notes.size, 1)
+                    }
                     verticalScrollAxisRange = ScrollAxisRange({ scrollOffset.floatValue }, { maximum })
                     scrollBy { _, y -> scope.launch { scrolling.scroll { scrollBy(y) } }; true }
                     scrollToIndex { index ->
-                        if (index !in notes.indices) false else {
-                            notifyScroll.value()
-                            scrollOffset.floatValue = targets.first { it.note?.id == notes[index].id }.let {
-                                (if (view == LibraryView.LIST) it.list else it.cards).top
-                            }.coerceIn(0f, maximum)
-                            true
-                        }
+                        val note = notes.getOrNull(index) ?: return@scrollToIndex false
+                        val target = targets.firstOrNull { it.note?.id == note.id } ?: return@scrollToIndex false
+                        notifyScroll.value()
+                        scrollOffset.floatValue = (if (view == LibraryView.LIST) target.list else target.cards)
+                            .top
+                            .coerceIn(0f, maximum)
+                        true
                     }
                 },
         ) { constraints ->
@@ -376,7 +448,11 @@ internal fun NoteCollection(
                 else {
                     val bounds = if (start.width == end.width && start.height == end.height) end
                         else start.interpolate(end, reflowProgress.floatValue)
-                    index to measure(index, Constraints.fixed(bounds.width.roundToInt().coerceAtLeast(1), bounds.height.roundToInt().coerceAtLeast(1)))
+                    val itemConstraints = Constraints.fixed(
+                        bounds.width.roundToInt().coerceAtLeast(1),
+                        bounds.height.roundToInt().coerceAtLeast(1),
+                    )
+                    index to compose(index).map { it.measure(itemConstraints) }
                 }
             }
             layout(constraints.maxWidth, constraints.maxHeight) {
@@ -391,8 +467,61 @@ internal fun NoteCollection(
     }
 }
 
+private val EmptyPreview = AnnotatedString("")
+
+private data class PreviewKey(
+    val markdown: String,
+    val mode: EditorMode,
+    val linkColor: Color,
+    val imageLabel: String,
+)
+
+private data class HeightKey(
+    val markdown: String,
+    val mode: EditorMode,
+    val imageLabel: String,
+)
+
+internal data class MeasuredBody(
+    val measuredWidth: Int,
+    val height: Int,
+    val lineCount: Int,
+    val maxLineWidth: Float,
+    val hasVisualOverflow: Boolean,
+) {
+    /**
+     * Returns true when [height] is mathematically guaranteed to be unchanged at [contentWidth]
+     * under greedy line wrapping with at most [maxLines] lines.
+     */
+    fun validFor(contentWidth: Int, maxLines: Int): Boolean {
+        if (contentWidth == measuredWidth || lineCount == 0) return true
+        val minWidth = ceil(maxLineWidth).toInt() + 1
+        if (lineCount == 1 && !hasVisualOverflow) return contentWidth >= minWidth
+        if (contentWidth < measuredWidth) {
+            if (contentWidth >= minWidth) return true
+            if (lineCount >= maxLines && hasVisualOverflow) return true
+        }
+        return false
+    }
+}
+
+private data class CachedNoteHeights(
+    val key: HeightKey,
+    val listBody: MeasuredBody,
+    val cardBody: MeasuredBody,
+)
+
+private fun TextLayoutResult.maxLineWidth(): Float {
+    var widest = 0f
+    for (line in 0 until lineCount) {
+        val lineWidth = getLineRight(line) - getLineLeft(line)
+        if (lineWidth > widest) widest = lineWidth
+    }
+    return widest
+}
+
 private data class CollectionTarget(
-    val key: String, val note: NoteSummary?, val heading: String?, val list: CardBounds, val cards: CardBounds,
+    val key: String, val note: NoteSummary?, val preview: AnnotatedString, val heading: String?, val list: CardBounds, val cards: CardBounds,
 )
 
 /** Retains departing items until they fade, and retargets from their current bounds on fast searches. */
