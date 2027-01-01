@@ -18,6 +18,7 @@ import androidx.compose.animation.SizeTransform
 import androidx.compose.ui.graphics.CompositingStrategy
 import com.kgs.notes.design.LocalKgsInlineSheet
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -225,7 +226,13 @@ import com.kgs.notes.engine.NoteSyncState
 import com.kgs.notes.engine.AttachmentId
 import com.kgs.notes.engine.LocalSourceId
 import com.kgs.notes.engine.SourceId
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
 import java.io.InputStream
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Date
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -272,6 +279,8 @@ data class NotesActions(
     val onAttachmentMetadataPreferenceChange: (AttachmentMetadataPreference) -> Unit = {},
     val onAddImage: () -> Unit = {},
     val openManagedAttachment: (String) -> InputStream? = { null },
+    val openManagedAttachmentForNote: (NoteId, String) -> InputStream? = { _, id -> openManagedAttachment(id) },
+    val managedAttachmentTypeForNote: (NoteId, String) -> String? = { _, _ -> null },
     val onMessageDismissed: () -> Unit = {},
     val onRenameNote: (NoteId, String) -> Unit = { _, _ -> },
     val onSelectedNotesAction: (Set<NoteId>, NoteSelectionOperation, String) -> Unit = { _, _, _ -> },
@@ -306,8 +315,9 @@ internal fun DarkModePreference.isDark(): Boolean = when (this) {
 fun KgsNotesApp(viewModel: NotesViewModel, onExternalPreviewClosed: () -> Unit = {}) {
     val strings = androidx.compose.ui.platform.LocalResources.current
 
-    val state by viewModel.state.collectAsState()
-    KgsNotesTheme(darkTheme = state.darkMode.isDark(), theme = state.theme) {
+    val appearance by viewModel.appearance.collectAsState()
+    KgsNotesTheme(darkTheme = appearance.darkMode.isDark(), theme = appearance.theme) {
+        val state by viewModel.state.collectAsState()
         val editorDock = remember { KgsSheetDock() }
         CompositionLocalProvider(LocalKgsSheetDock provides if (state.externalFile != null) editorDock else null) {
         val context = LocalContext.current
@@ -322,6 +332,9 @@ fun KgsNotesApp(viewModel: NotesViewModel, onExternalPreviewClosed: () -> Unit =
         val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
             uri?.let { viewModel.importImage(it, removePrivateMetadata) }
         }
+        val latestAttachmentPreference by rememberUpdatedState(state.attachmentMetadataPreference)
+        val latestImagePicker by rememberUpdatedState(imagePicker)
+        val latestStrings by rememberUpdatedState(strings)
         val exportRequest = state.exportRequest
         val latestExport by rememberUpdatedState(exportRequest)
         val exportResult: (Uri?) -> Unit = { uri ->
@@ -336,38 +349,12 @@ fun KgsNotesApp(viewModel: NotesViewModel, onExternalPreviewClosed: () -> Unit =
                 (if (request.file.archive) archiveExport else markdownExport).launch(request.file.fileName)
             }.onFailure {
                 viewModel.cancelExport()
-                android.widget.Toast.makeText(context, strings.getString(UiR.ui_no_file_picker_is_available), android.widget.Toast.LENGTH_SHORT).show()
+                android.widget.Toast.makeText(context, latestStrings.getString(UiR.ui_no_file_picker_is_available), android.widget.Toast.LENGTH_SHORT).show()
             }
         }
         val externalFile = state.externalFile
-        if (externalFile != null) {
-            key(externalFile.sessionKey) {
-            ExternalFileScreen(
-                file = externalFile,
-                sources = state.sources,
-                onTextChange = { viewModel.updateExternalText(externalFile.sessionKey, it) },
-                onModeChange = { viewModel.setExternalEditorMode(externalFile.sessionKey, it) },
-                onCopy = { viewModel.copyExternalFileToSource(externalFile.sessionKey, it) },
-                onClose = { viewModel.closeExternalFile(externalFile.sessionKey, onClosed = onExternalPreviewClosed) },
-                onRetry = { viewModel.retryExternalSave(externalFile.sessionKey) },
-                onDiscard = { viewModel.closeExternalFile(externalFile.sessionKey, discard = true, onClosed = onExternalPreviewClosed) },
-                onDismissCloseWarning = { viewModel.dismissExternalCloseWarning(externalFile.sessionKey) },
-                onEditOriginal = {
-                    if (editPermissionSessionKey == null) {
-                        editPermissionSessionKey = externalFile.sessionKey
-                        runCatching {
-                            externalEditPicker.launch(arrayOf("text/*", "application/octet-stream", "application/markdown", "application/x-markdown"))
-                        }.onFailure {
-                            editPermissionSessionKey = null
-                            android.widget.Toast.makeText(context, strings.getString(UiR.ui_no_file_picker_is_available), android.widget.Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                },
-            )
-            }
-        } else KgsNotesScreen(
-            state = state.copy(fold = rememberNotesFold()),
-            actions = NotesActions(
+        val actions = remember(viewModel, context) {
+            NotesActions(
                 onCreate = viewModel::createNote,
                 onSelect = viewModel::selectNote,
                 onContentChange = viewModel::updateContent,
@@ -408,23 +395,25 @@ fun KgsNotesApp(viewModel: NotesViewModel, onExternalPreviewClosed: () -> Unit =
                 onEditorModeChange = viewModel::setEditorMode,
                 onAttachmentMetadataPreferenceChange = viewModel::setAttachmentMetadataPreference,
                 onAddImage = {
-                    when (state.attachmentMetadataPreference) {
+                    when (latestAttachmentPreference) {
                         AttachmentMetadataPreference.ASK_EVERY_TIME -> imageImportDialogOpen = true
                         AttachmentMetadataPreference.REMOVE_PRIVATE_METADATA -> {
                             removePrivateMetadata = true
-                            imagePicker.launch(
+                            latestImagePicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
                         }
                         AttachmentMetadataPreference.KEEP_ORIGINAL -> {
                             removePrivateMetadata = false
-                            imagePicker.launch(
+                            latestImagePicker.launch(
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
                             )
                         }
                     }
                 },
                 openManagedAttachment = viewModel::openManagedAttachment,
+                openManagedAttachmentForNote = viewModel::openManagedAttachment,
+                managedAttachmentTypeForNote = viewModel::managedAttachmentType,
                 onMessageDismissed = viewModel::clearUserMessage,
                 onRenameNote = viewModel::renameNote,
                 onSelectedNotesAction = viewModel::applyToNotes,
@@ -448,17 +437,57 @@ fun KgsNotesApp(viewModel: NotesViewModel, onExternalPreviewClosed: () -> Unit =
                 editorPosition = viewModel::editorPosition,
                 onEditorPositionChange = viewModel::rememberEditorPosition,
                 onOpenProjectLink = { url ->
-                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                        .onFailure { android.widget.Toast.makeText(context, strings.getString(UiR.ui_no_browser_is_available), android.widget.Toast.LENGTH_SHORT).show() }
+                    val parsed = Uri.parse(url)
+                    if (parsed.scheme.equals("https", ignoreCase = true)) {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, parsed).addCategory(Intent.CATEGORY_BROWSABLE))
+                        }.onFailure {
+                            android.widget.Toast.makeText(context, latestStrings.getString(UiR.ui_no_browser_is_available), android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 },
-            ),
+            )
+        }
+        if (externalFile != null) {
+            key(externalFile.sessionKey) {
+            ExternalFileScreen(
+                file = externalFile,
+                sources = state.sources,
+                onTextChange = { viewModel.updateExternalText(externalFile.sessionKey, it) },
+                onModeChange = { viewModel.setExternalEditorMode(externalFile.sessionKey, it) },
+                onCopy = { viewModel.copyExternalFileToSource(externalFile.sessionKey, it) },
+                onClose = { viewModel.closeExternalFile(externalFile.sessionKey, onClosed = onExternalPreviewClosed) },
+                onRetry = { viewModel.retryExternalSave(externalFile.sessionKey) },
+                onDiscard = { viewModel.closeExternalFile(externalFile.sessionKey, discard = true, onClosed = onExternalPreviewClosed) },
+                onDismissCloseWarning = { viewModel.dismissExternalCloseWarning(externalFile.sessionKey) },
+                onEditOriginal = {
+                    if (editPermissionSessionKey == null) {
+                        editPermissionSessionKey = externalFile.sessionKey
+                        runCatching {
+                            externalEditPicker.launch(arrayOf("text/*", "application/octet-stream", "application/markdown", "application/x-markdown"))
+                        }.onFailure {
+                            editPermissionSessionKey = null
+                            android.widget.Toast.makeText(context, latestStrings.getString(UiR.ui_no_file_picker_is_available), android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                },
+            )
+            }
+        } else KgsNotesScreen(
+            state = state.copy(fold = rememberNotesFold()),
+            actions = actions,
         )
         LaunchedEffect(state.sourceConnection.browserUrl) {
             val browserUrl = state.sourceConnection.browserUrl ?: return@LaunchedEffect
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(browserUrl)))
-            }
+            val parsed = Uri.parse(browserUrl)
+            val launched = parsed.scheme.equals("https", ignoreCase = true) && runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, parsed).addCategory(Intent.CATEGORY_BROWSABLE))
+            }.isSuccess
             viewModel.browserLaunchHandled()
+            if (!launched) {
+                android.widget.Toast.makeText(context, latestStrings.getString(UiR.ui_no_browser_is_available), android.widget.Toast.LENGTH_SHORT).show()
+                viewModel.dismissSourceConnection()
+            }
         }
         ImageImportDialog(
             expanded = imageImportDialogOpen,
@@ -492,7 +521,10 @@ private fun NextcloudConnectionDialog(
         var sourceName by rememberSaveable(state.editingSourceId?.value) { mutableStateOf(state.initialName) }
         var serverUrl by rememberSaveable(state.editingSourceId?.value) { mutableStateOf(state.initialServerUrl) }
         var loginName by rememberSaveable(state.editingSourceId?.value) { mutableStateOf(state.initialLoginName) }
-        var appPassword by rememberSaveable { mutableStateOf("") }
+        var appPassword by remember(state.editingSourceId?.value) { mutableStateOf("") }
+        LaunchedEffect(state.visible) {
+            if (!state.visible) appPassword = ""
+        }
         var mode by rememberSaveable(state.editingSourceId?.value) {
             mutableStateOf(
                 if (state.editingSourceId == null) NextcloudSetupMode.BROWSER else NextcloudSetupMode.APP_PASSWORD,
@@ -538,6 +570,7 @@ private fun NextcloudConnectionDialog(
                     tag = "nextcloud-address",
                     placeholder = "cloud.example.com",
                     enabled = !busy && state.editingSourceId == null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
                 )
                 if (mode == NextcloudSetupMode.APP_PASSWORD) {
                     KgsConnectionField(
@@ -546,6 +579,7 @@ private fun NextcloudConnectionDialog(
                         label = strings.getString(UiR.ui_username),
                     tag = "nextcloud-username",
                         enabled = !busy && state.editingSourceId == null,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
                     )
                     KgsConnectionField(
                         value = appPassword,
@@ -554,6 +588,7 @@ private fun NextcloudConnectionDialog(
                     tag = "nextcloud-app-password",
                         enabled = !busy,
                         password = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false),
                     )
                 }
                 if (state.message != null) {
@@ -641,6 +676,7 @@ private fun KgsConnectionField(
     enabled: Boolean,
     placeholder: String = "",
     password: Boolean = false,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(
@@ -654,6 +690,7 @@ private fun KgsConnectionField(
             placeholder = placeholder,
             enabled = enabled,
             visualTransformation = if (password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+            keyboardOptions = keyboardOptions,
             containerColor = MaterialTheme.colorScheme.background,
             modifier = Modifier
                 .fillMaxWidth()
@@ -985,7 +1022,11 @@ fun KgsNotesScreen(
 
         NotesDrawer(
             visible = drawerOpen,
-            state = state,
+            sources = state.sources,
+            syncingSources = state.syncingSources,
+            categories = state.categories,
+            destination = state.destination,
+            libraryCategory = state.libraryCategory,
             onDismiss = { drawerOpen = false },
             onToggleSource = actions.onToggleSourceVisibility,
             onSync = actions.onRefreshSources,
@@ -1525,19 +1566,22 @@ private fun LibraryCollection(
             focusManager.clearFocus()
         }
     }
+    val currentSearchFocused by rememberUpdatedState(searchFocused)
+    val currentSearchBounds by rememberUpdatedState(searchBounds)
+    val currentCollectionOrigin by rememberUpdatedState(collectionOrigin)
     Column(
         Modifier
             .fillMaxSize()
             .onGloballyPositioned { collectionOrigin = it.boundsInRoot().topLeft }
-            .pointerInput(searchFocused, searchBounds) {
+            .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(
                         requireUnconsumed = false,
                         pass = PointerEventPass.Final,
                     )
                     val tapped = awaitTapReleaseEvenIfConsumed(PointerEventPass.Final)
-                    val bounds = searchBounds
-                    if (tapped && searchFocused && bounds != null && !bounds.contains(down.position + collectionOrigin)) {
+                    val bounds = currentSearchBounds
+                    if (tapped && currentSearchFocused && bounds != null && !bounds.contains(down.position + currentCollectionOrigin)) {
                         focusManager.clearFocus()
                     }
                 }
@@ -1828,7 +1872,7 @@ private fun LibraryCollection(
                         ascending = shown.state.ascending,
                         dateByCreated = shown.state.sort == LibrarySort.LAST_CREATED,
                         onScroll = onScroll,
-                    ) { note, cardModifier ->
+                    ) { note, preview, today, zone, timeFormat, dateFormat, cardModifier ->
                         SwipeToDeleteNote(
                             enabled = destination != LibraryDestination.TRASH && selectedIds.isEmpty(),
                             onDelete = { actions.onSelectedNotesAction(setOf(note.id), NoteSelectionOperation.TRASH, "") },
@@ -1836,7 +1880,11 @@ private fun LibraryCollection(
                         ) { swipeModifier ->
                             NoteCard(
                                 note = note,
-                                previewMode = shown.state.previewModes[note.id] ?: EditorMode.RICH,
+                                preview = preview,
+                                today = today,
+                                zone = zone,
+                                timeFormat = timeFormat,
+                                dateFormat = dateFormat,
                                 trashed = destination == LibraryDestination.TRASH,
                                 selected = note.id == selectedId,
                                 highlighted = note.id in selectedIds,
@@ -2323,9 +2371,11 @@ internal fun LocalNotesGlyph(color: Color, filled: Boolean = false) {
 
 @Composable
 internal fun CloudGlyph(color: Color, filled: Boolean = false) {
+    val path = remember { androidx.compose.ui.graphics.Path() }
     Canvas(Modifier.size(22.dp)) {
         val stroke = size.minDimension * .085f
-        val path = androidx.compose.ui.graphics.Path().apply {
+        path.reset()
+        path.apply {
             moveTo(size.width * .22f, size.height * .7f)
             cubicTo(size.width * .06f, size.height * .7f, size.width * .06f, size.height * .44f, size.width * .25f, size.height * .43f)
             cubicTo(size.width * .32f, size.height * .18f, size.width * .68f, size.height * .18f, size.width * .74f, size.height * .45f)
@@ -2342,9 +2392,11 @@ internal fun CloudGlyph(color: Color, filled: Boolean = false) {
 
 @Composable
 internal fun PrivacyGlyph(color: Color) {
+    val shield = remember { androidx.compose.ui.graphics.Path() }
     Canvas(Modifier.size(22.dp)) {
         val stroke = size.minDimension * .09f
-        val shield = androidx.compose.ui.graphics.Path().apply {
+        shield.reset()
+        shield.apply {
             moveTo(size.width * .5f, size.height * .08f)
             lineTo(size.width * .82f, size.height * .22f)
             lineTo(size.width * .78f, size.height * .58f)
@@ -2478,7 +2530,11 @@ private fun DrawerSyncButton(syncing: Boolean, onSync: () -> Unit) {
 @Composable
 private fun NotesDrawer(
     visible: Boolean,
-    state: NotesUiState,
+    sources: List<SourceChoice>,
+    syncingSources: Boolean,
+    categories: List<String>,
+    destination: LibraryDestination,
+    libraryCategory: String?,
     onDismiss: () -> Unit,
     onToggleSource: (SourceId) -> Unit,
     onSync: () -> Unit,
@@ -2490,7 +2546,7 @@ private fun NotesDrawer(
 
     val motion = LocalKgsMotion.current
     val closed by rememberUpdatedState(onClosed)
-    val progress by animateFloatAsState(
+    val progress = animateFloatAsState(
         targetValue = if (visible) 1f else 0f,
         animationSpec = if (visible) motion.defaultSpatialSpec() else tween(220, easing = motion.standard),
         label = "drawer slide",
@@ -2499,16 +2555,21 @@ private fun NotesDrawer(
     var dragOffset by remember { mutableFloatStateOf(0f) }
     val drawerWidth = 292.dp
     val drawerWidthPx = with(LocalDensity.current) { drawerWidth.toPx() }
-    val effectiveProgress = (progress + dragOffset / drawerWidthPx).coerceIn(0f, 1f)
+    fun currentEffectiveProgress(): Float = (progress.value + dragOffset / drawerWidthPx).coerceIn(0f, 1f)
+    val showScrim by remember(drawerWidthPx) { derivedStateOf { currentEffectiveProgress() > .01f } }
+    val showDrawer by remember(drawerWidthPx) { derivedStateOf { currentEffectiveProgress() > .001f } }
     val statusTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val navigationBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val sortedCategories = remember(categories) {
+        categories.filter(String::isNotBlank).distinct().sortedBy(String::lowercase)
+    }
 
     Box(Modifier.fillMaxSize()) {
-        if (effectiveProgress > .01f) {
+        if (showScrim) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = .34f * effectiveProgress))
+                    .drawBehind { drawRect(Color.Black.copy(alpha = .34f * currentEffectiveProgress())) }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -2516,7 +2577,7 @@ private fun NotesDrawer(
                     ),
             )
         }
-        if (effectiveProgress > .001f) {
+        if (showDrawer) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(topEnd = 18.dp, bottomEnd = 18.dp),
@@ -2527,15 +2588,15 @@ private fun NotesDrawer(
                     .fillMaxHeight()
                     .offset {
                         IntOffset(
-                            x = (-drawerWidthPx * (1f - effectiveProgress)).roundToInt(),
+                            x = (-drawerWidthPx * (1f - currentEffectiveProgress())).roundToInt(),
                             y = 0,
                         )
                     }
-                    .pointerInput(visible) {
+                    .pointerInput(visible, drawerWidthPx) {
                         detectHorizontalDragGestures(
                             onDragCancel = { dragOffset = 0f },
                             onDragEnd = {
-                                if (effectiveProgress < .72f) onDismiss()
+                                if (currentEffectiveProgress() < .72f) onDismiss()
                                 dragOffset = 0f
                             },
                         ) { change, amount ->
@@ -2561,7 +2622,7 @@ private fun NotesDrawer(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         item(key = "sources-heading") { DrawerSectionTitle(strings.getString(UiR.ui_sources)) }
-                        items(state.sources, key = { "source:${it.id.value}" }) { source ->
+                        items(sources, key = { "source:${it.id.value}" }) { source ->
                             DrawerRow(
                                 label = source.name,
                                 selected = source.visible,
@@ -2576,21 +2637,21 @@ private fun NotesDrawer(
                             )
                         }
                         item(key = "sync") {
-                            DrawerSyncButton(state.syncingSources, onSync)
+                            DrawerSyncButton(syncingSources, onSync)
                         }
                         item(key = "notes-heading") { DrawerSectionTitle(strings.getString(UiR.ui_notes), topSpace = true) }
                         item(key = "all-notes") {
-                            DrawerRow(strings.getString(UiR.ui_all_notes), selected = state.destination == LibraryDestination.NOTES && state.libraryCategory == null,
+                            DrawerRow(strings.getString(UiR.ui_all_notes), selected = destination == LibraryDestination.NOTES && libraryCategory == null,
                                 onClick = { onCategory(null) }, navigation = true, testTag = "sidebar-all-notes",
                                 icon = { AllNotesGlyph(MaterialTheme.colorScheme.onSurfaceVariant) })
                         }
                         item(key = "no-category") {
-                            DrawerRow(strings.getString(UiR.ui_no_category), selected = state.destination == LibraryDestination.NOTES && state.libraryCategory == "",
+                            DrawerRow(strings.getString(UiR.ui_no_category), selected = destination == LibraryDestination.NOTES && libraryCategory == "",
                                 onClick = { onCategory("") }, navigation = true, testTag = "sidebar-no-category",
                                 icon = { CategoryIcon(false, MaterialTheme.colorScheme.onSurfaceVariant) })
                         }
-                        items(state.categories.filter(String::isNotBlank).distinct().sortedBy(String::lowercase), key = { "category:$it" }) { category ->
-                            DrawerRow(category, selected = state.destination == LibraryDestination.NOTES && state.libraryCategory == category,
+                        items(sortedCategories, key = { "category:$it" }) { category ->
+                            DrawerRow(category, selected = destination == LibraryDestination.NOTES && libraryCategory == category,
                                 onClick = { onCategory(category) }, navigation = true, testTag = "sidebar-category-$category",
                                 icon = { CategoryIcon(false, MaterialTheme.colorScheme.onSurfaceVariant) })
                         }
@@ -2598,7 +2659,7 @@ private fun NotesDrawer(
                     Spacer(Modifier.height(12.dp))
                     DrawerRow(
                         label = strings.getString(UiR.ui_trash),
-                        selected = state.destination == LibraryDestination.TRASH,
+                        selected = destination == LibraryDestination.TRASH,
                         onClick = { onDestination(LibraryDestination.TRASH) },
                         navigation = true,
                         icon = { Icon(Icons.Default.Delete, contentDescription = null) },
@@ -2606,7 +2667,7 @@ private fun NotesDrawer(
                     Spacer(Modifier.height(4.dp))
                     DrawerRow(
                         label = strings.getString(UiR.ui_settings),
-                        selected = state.destination == LibraryDestination.SETTINGS,
+                        selected = destination == LibraryDestination.SETTINGS,
                         onClick = { onDestination(LibraryDestination.SETTINGS) },
                         navigation = true,
                         icon = { Icon(Icons.Default.Settings, contentDescription = null) },
@@ -2692,7 +2753,11 @@ private fun DrawerRow(
 @Composable
 private fun NoteCard(
     note: NoteSummary,
-    previewMode: EditorMode,
+    preview: AnnotatedString,
+    today: LocalDate,
+    zone: ZoneId,
+    timeFormat: java.text.DateFormat,
+    dateFormat: java.text.DateFormat,
     trashed: Boolean,
     selected: Boolean,
     highlighted: Boolean,
@@ -2703,13 +2768,6 @@ private fun NoteCard(
     modifier: Modifier,
 ) {
     val strings = androidx.compose.ui.platform.LocalResources.current
-
-    val context = LocalContext.current
-    val previewMarkdown = note.previewMarkdown.ifBlank { note.snippet }
-    val linkColor = MaterialTheme.colorScheme.primary
-    val preview = remember(previewMarkdown, previewMode, linkColor) {
-        noteCardPreview(previewMarkdown, previewMode, linkColor, strings.getString(UiR.ui_image))
-    }
     val motion = LocalKgsMotion.current
     val container by animateColorAsState(
         targetValue = when {
@@ -2843,13 +2901,12 @@ private fun NoteCard(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Text(
-                                remember(note.updatedAt, context) {
+                                remember(note.updatedAt, today, zone, timeFormat, dateFormat) {
                                     val updated = Date.from(note.updatedAt)
-                                    val zone = java.time.ZoneId.systemDefault()
-                                    if (note.updatedAt.atZone(zone).toLocalDate() == java.time.LocalDate.now(zone)) {
-                                        android.text.format.DateFormat.getTimeFormat(context).format(updated)
+                                    if (note.updatedAt.atZone(zone).toLocalDate() == today) {
+                                        timeFormat.format(updated)
                                     } else {
-                                        android.text.format.DateFormat.getDateFormat(context).format(updated)
+                                        dateFormat.format(updated)
                                     }
                                 },
                                 style = MaterialTheme.typography.labelSmall,
@@ -3293,12 +3350,31 @@ private fun EditorPane(
             .then(if (stableLayoutScope == null) Modifier else with(stableLayoutScope) { Modifier.skipToLookaheadSize() })
             .testTag("note-editor"),
     ) {
-        EditorHeader(state, note, actions, showBack, noteMorph)
+        EditorHeader(
+            noteId = note.id,
+            title = note.title,
+            readOnly = note.readOnly,
+            noteState = note.state,
+            syncState = note.syncState,
+            category = note.category,
+            favorite = note.favorite,
+            sourceId = note.sourceId,
+            canExpandEditor = state.canExpandEditor,
+            editorLayout = state.editorLayout,
+            changingSource = state.changingSource,
+            saving = state.saving,
+            categories = state.categories,
+            sources = state.sources,
+            actions = actions,
+            showBack = showBack,
+            noteMorph = noteMorph,
+        )
         if (state.saveFailed) SaveFailureBanner(actions)
         if (note.readOnly && note.state != NoteState.TRASHED) ReadOnlyBanner(actions)
         if (note.state == NoteState.TRASHED) {
             TrashedNote(note, actions, Modifier.fillMaxSize())
         } else {
+            val isLocalNote = note.sourceId == LocalSourceId
             key(note.id) {
             KgsMarkdownEditor(
                 markdown = note.markdown,
@@ -3310,10 +3386,21 @@ private fun EditorPane(
                 onModeChange = actions.onEditorModeChange,
                 onAddImage = actions.onAddImage,
                 canAddImage = !note.readOnly && (state.sources.firstOrNull { it.id == note.sourceId }?.supportsAttachments
-                    ?: (note.sourceId == LocalSourceId)),
+                    ?: isLocalNote),
                 // The Source only accepts Favorite changes for a shared read-only Note.
                 readOnly = note.readOnly,
-                openManagedAttachment = actions.openManagedAttachment,
+                allowRemoteResources = false,
+                expectedNoteId = if (isLocalNote) note.id.value else "",
+                openManagedAttachment = if (isLocalNote) {
+                    { attachmentId -> actions.openManagedAttachmentForNote(note.id, attachmentId) }
+                } else {
+                    { null }
+                },
+                managedAttachmentType = if (isLocalNote) {
+                    { attachmentId -> actions.managedAttachmentTypeForNote(note.id, attachmentId) }
+                } else {
+                    { null }
+                },
                 modifier = Modifier.fillMaxSize(),
                 openingTransitionMillis = openingTransitionMillis,
                 bodyModifier = Modifier.noteMorphBounds(noteMorph, note.id, "body"),
@@ -3338,16 +3425,26 @@ private fun EditorPane(
 
 @Composable
 private fun EditorHeader(
-    state: NotesUiState,
-    note: Note,
+    noteId: NoteId,
+    title: String,
+    readOnly: Boolean,
+    noteState: NoteState,
+    syncState: NoteSyncState,
+    category: String,
+    favorite: Boolean,
+    sourceId: SourceId,
+    canExpandEditor: Boolean,
+    editorLayout: EditorLayoutPreference,
+    changingSource: Boolean,
+    saving: Boolean,
+    categories: List<String>,
+    sources: List<SourceChoice>,
     actions: NotesActions,
     showBack: Boolean,
     noteMorph: NoteMorph? = null,
 ) {
     val strings = androidx.compose.ui.platform.LocalResources.current
 
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focusManager = LocalFocusManager.current
     var categoryDialogOpen by remember { mutableStateOf(false) }
     var sourceDialogOpen by remember { mutableStateOf(false) }
     var actionsMenuOpen by remember { mutableStateOf(false) }
@@ -3373,53 +3470,55 @@ private fun EditorHeader(
                     )
                 }
             }
-            KgsNoteTitleField(
-                value = note.title,
-                onValueChange = actions.onRename,
-                readOnly = note.readOnly,
-                textStyle = noteMorphTitleStyle(noteMorph, editor = true),
-                height = 40.dp,
-                modifier = Modifier
-                    .weight(1f)
-                    .editorTitleBackOverlap(if (showBack) 6.dp else 0.dp)
-                    .noteMorphBounds(noteMorph, note.id, "title")
-                    .testTag("editor-title"),
-            )
-            if (state.canExpandEditor) {
-                val layoutLabel = if (state.editorLayout == EditorLayoutPreference.FULL_SCREEN) strings.getString(UiR.ui_show_library) else strings.getString(UiR.ui_full_screen_note)
+            key(noteId) {
+                KgsNoteTitleField(
+                    value = title,
+                    onValueChange = actions.onRename,
+                    readOnly = readOnly,
+                    textStyle = noteMorphTitleStyle(noteMorph, editor = true),
+                    height = 40.dp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .editorTitleBackOverlap(if (showBack) 6.dp else 0.dp)
+                        .noteMorphBounds(noteMorph, noteId, "title")
+                        .testTag("editor-title"),
+                )
+            }
+            if (canExpandEditor) {
+                val layoutLabel = if (editorLayout == EditorLayoutPreference.FULL_SCREEN) strings.getString(UiR.ui_show_library) else strings.getString(UiR.ui_full_screen_note)
                 ExpressiveIconButton(
                     label = layoutLabel,
-                    onClick = { actions.onEditorLayoutChange(if (state.editorLayout == EditorLayoutPreference.FULL_SCREEN) EditorLayoutPreference.AUTOMATIC else EditorLayoutPreference.FULL_SCREEN) },
+                    onClick = { actions.onEditorLayoutChange(if (editorLayout == EditorLayoutPreference.FULL_SCREEN) EditorLayoutPreference.AUTOMATIC else EditorLayoutPreference.FULL_SCREEN) },
                     modifier = Modifier.semantics { contentDescription = layoutLabel },
-                ) { PaneLayoutIcon(state.editorLayout == EditorLayoutPreference.FULL_SCREEN, MaterialTheme.colorScheme.onSurfaceVariant) }
+                ) { PaneLayoutIcon(editorLayout == EditorLayoutPreference.FULL_SCREEN, MaterialTheme.colorScheme.onSurfaceVariant) }
             }
             SaveStatusIndicator(
                 status = when {
-                    state.changingSource -> EditorSaveStatus.SYNCING
-                    note.syncState == NoteSyncState.SYNCING -> EditorSaveStatus.SYNCING
-                    state.saving -> EditorSaveStatus.SAVING
-                    else -> noteSaveStatus(note.syncState)
+                    changingSource -> EditorSaveStatus.SYNCING
+                    syncState == NoteSyncState.SYNCING -> EditorSaveStatus.SYNCING
+                    saving -> EditorSaveStatus.SAVING
+                    else -> noteSaveStatus(syncState)
                 },
                 onClick = { toggleSheet(sourceDialogOpen) { sourceDialogOpen = it } },
             )
-            if (note.state != NoteState.TRASHED) {
-                if (!note.readOnly) KgsTooltip(strings.getString(UiR.ui_category)) {
+            if (noteState != NoteState.TRASHED) {
+                if (!readOnly) KgsTooltip(strings.getString(UiR.ui_category)) {
                     KgsExpressiveSurface(
                         onClick = { toggleSheet(categoryDialogOpen) { categoryDialogOpen = it } },
                         restingCorners = KgsCornerRadii(12.dp),
                         modifier = Modifier
                             .size(40.dp)
                             .semantics {
-                                contentDescription = if (note.category.isBlank()) {
+                                contentDescription = if (category.isBlank()) {
                                     strings.getString(UiR.ui_choose_category)
                                 } else {
-                                    strings.getString(UiR.ui_choose_category_value, note.category)
+                                    strings.getString(UiR.ui_choose_category_value, category)
                                 }
                             },
                     ) {
                         CategoryIcon(
-                            filled = note.category.isNotBlank(),
-                            color = if (note.category.isNotBlank()) {
+                            filled = category.isNotBlank(),
+                            color = if (category.isNotBlank()) {
                                 LocalKgsAccentColors.current.focus
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -3444,15 +3543,15 @@ private fun EditorHeader(
                         title = strings.getString(UiR.ui_note_actions),
                         onDismissRequest = { actionsMenuOpen = false },
                     ) {
-                        val favoriteLabel = if (note.favorite) strings.getString(UiR.ui_unfavourite) else strings.getString(UiR.ui_favourite)
+                        val favoriteLabel = if (favorite) strings.getString(UiR.ui_unfavourite) else strings.getString(UiR.ui_favourite)
                         KgsTooltip(favoriteLabel) {
                             KgsDropdownMenuItem(
                                 text = favoriteLabel,
                                 icon = {
                                     Icon(
-                                        if (note.favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                        if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
                                         contentDescription = null,
-                                        tint = if (note.favorite) FavoriteRed else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        tint = if (favorite) FavoriteRed else MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 },
                                 onClick = {
@@ -3461,7 +3560,7 @@ private fun EditorHeader(
                                 },
                             )
                         }
-                        if (note.sourceId != LocalSourceId) KgsTooltip(strings.getString(UiR.ui_copy_to_local_source)) {
+                        if (sourceId != LocalSourceId) KgsTooltip(strings.getString(UiR.ui_copy_to_local_source)) {
                             KgsDropdownMenuItem(
                                 text = strings.getString(UiR.ui_copy_to_local_source),
                                 icon = { LocalNotesGlyph(MaterialTheme.colorScheme.onSurfaceVariant) },
@@ -3481,7 +3580,7 @@ private fun EditorHeader(
                                 },
                             )
                         }
-                        if (!note.readOnly) KgsTooltip(strings.getString(UiR.ui_delete)) {
+                        if (!readOnly) KgsTooltip(strings.getString(UiR.ui_delete)) {
                             KgsDropdownMenuItem(
                                 text = strings.getString(UiR.ui_delete),
                                 contentColor = DestructiveRed,
@@ -3506,8 +3605,8 @@ private fun EditorHeader(
 
     CategoryDialog(
         expanded = categoryDialogOpen,
-        current = note.category,
-        categories = state.categories,
+        current = category,
+        categories = categories,
         onSelect = {
             actions.onCategoryChange(it)
             categoryDialogOpen = false
@@ -3517,8 +3616,8 @@ private fun EditorHeader(
 
     SourceDialog(
         expanded = sourceDialogOpen,
-        current = note.sourceId,
-        sources = state.sources,
+        current = sourceId,
+        sources = sources,
         onSelect = {
             actions.onSourceChange(it)
             sourceDialogOpen = false
@@ -3529,7 +3628,7 @@ private fun EditorHeader(
     NoteDeleteConfirmationDialog(
         expanded = deleteConfirmationOpen,
         permanently = false,
-        titles = listOf(note.title),
+        titles = listOf(title),
         onConfirm = {
             deleteConfirmationOpen = false
             actions.onMoveToTrash()
@@ -3776,7 +3875,7 @@ private fun SaveStatusGlyph(status: EditorSaveStatus) {
     val orange = Color(0xFFF28C28)
     val green = Color(0xFF2E9B62)
     val loading = status == EditorSaveStatus.SAVING || status == EditorSaveStatus.SYNCING
-    val color by animateColorAsState(
+    val color = animateColorAsState(
         targetValue = when (status) {
             // Orange is reserved for problems; saving while typing is routine.
             EditorSaveStatus.NEEDS_ATTENTION -> orange
@@ -3786,32 +3885,37 @@ private fun SaveStatusGlyph(status: EditorSaveStatus) {
         animationSpec = motion.defaultEffectsSpec(),
         label = "save status color",
     )
-    val glyphProgress by animateFloatAsState(
+    val glyphProgress = animateFloatAsState(
         targetValue = if (loading) 0f else 1f,
         animationSpec = motion.defaultSpatialSpec(),
         label = "save status glyph",
     )
-    val sweep by animateFloatAsState(
+    val sweep = animateFloatAsState(
         targetValue = if (loading) 270f else 360f,
         animationSpec = motion.defaultSpatialSpec(),
         label = "save status sweep",
     )
-    val infinite = rememberInfiniteTransition(label = "saving rotation")
-    val rotation by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "saving rotation",
-    )
+    // Run the spinner only while actively saving/syncing so idle screens stay at rest.
+    val rotation = if (loading) {
+        rememberInfiniteTransition(label = "saving rotation").animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+            label = "saving rotation",
+        )
+    } else null
+    val cloudPath = remember { androidx.compose.ui.graphics.Path() }
 
     Canvas(Modifier.size(24.dp)) {
         val stroke = size.minDimension * .09f
         val inset = stroke / 2
-        rotate(if (loading) rotation else 0f) {
+        val currentColor = color.value
+        val currentProgress = glyphProgress.value
+        rotate(rotation?.value ?: 0f) {
             drawArc(
-                color = color,
+                color = currentColor,
                 startAngle = -90f,
-                sweepAngle = sweep,
+                sweepAngle = sweep.value,
                 useCenter = false,
                 topLeft = Offset(inset, inset),
                 size = Size(size.width - stroke, size.height - stroke),
@@ -3821,8 +3925,8 @@ private fun SaveStatusGlyph(status: EditorSaveStatus) {
         when (status) {
             EditorSaveStatus.SAVING, EditorSaveStatus.SYNCING -> Unit
             EditorSaveStatus.SAVED_LOCALLY -> {
-                val glyph = blue.copy(alpha = glyphProgress.coerceIn(0f, 1f))
-                val scale = .72f + .28f * glyphProgress
+                val glyph = blue.copy(alpha = currentProgress.coerceIn(0f, 1f))
+                val scale = .72f + .28f * currentProgress
                 val left = size.width * (.5f - .19f * scale)
                 val top = size.height * (.5f - .27f * scale)
                 drawRoundRect(
@@ -3835,19 +3939,20 @@ private fun SaveStatusGlyph(status: EditorSaveStatus) {
                 drawCircle(glyph, stroke * .32f, Offset(size.width * .5f, size.height * (.5f + .19f * scale)))
             }
             EditorSaveStatus.NEEDS_ATTENTION -> {
-                drawLine(color, Offset(size.width * .5f, size.height * .3f), Offset(size.width * .5f, size.height * .55f), stroke, StrokeCap.Round)
-                drawCircle(color, stroke * .6f, Offset(size.width * .5f, size.height * .7f))
+                drawLine(currentColor, Offset(size.width * .5f, size.height * .3f), Offset(size.width * .5f, size.height * .55f), stroke, StrokeCap.Round)
+                drawCircle(currentColor, stroke * .6f, Offset(size.width * .5f, size.height * .7f))
             }
             EditorSaveStatus.SYNCED -> {
-                val glyph = green.copy(alpha = glyphProgress.coerceIn(0f, 1f))
-                val path = androidx.compose.ui.graphics.Path().apply {
+                val glyph = green.copy(alpha = currentProgress.coerceIn(0f, 1f))
+                cloudPath.reset()
+                cloudPath.apply {
                     moveTo(size.width * .27f, size.height * .64f)
                     cubicTo(size.width * .13f, size.height * .64f, size.width * .13f, size.height * .44f, size.width * .3f, size.height * .43f)
                     cubicTo(size.width * .36f, size.height * .22f, size.width * .66f, size.height * .24f, size.width * .7f, size.height * .46f)
                     cubicTo(size.width * .86f, size.height * .47f, size.width * .86f, size.height * .65f, size.width * .72f, size.height * .65f)
                     close()
                 }
-                drawPath(path, glyph, style = Stroke(stroke * .78f, cap = StrokeCap.Round))
+                drawPath(cloudPath, glyph, style = Stroke(stroke * .78f, cap = StrokeCap.Round))
             }
         }
     }
@@ -3855,8 +3960,10 @@ private fun SaveStatusGlyph(status: EditorSaveStatus) {
 
 @Composable
 internal fun CategoryIcon(filled: Boolean, color: Color) {
+    val path = remember { androidx.compose.ui.graphics.Path() }
     Canvas(Modifier.size(24.dp).padding(2.dp)) {
-        val path = androidx.compose.ui.graphics.Path().apply {
+        path.reset()
+        path.apply {
             moveTo(size.width * .1f, size.height * .31f)
             quadraticTo(size.width * .1f, size.height * .2f, size.width * .22f, size.height * .2f)
             lineTo(size.width * .4f, size.height * .2f)

@@ -185,6 +185,13 @@ interface NotesEngine {
 
     fun openManagedAttachment(id: AttachmentId): InputStream?
 
+    /** Opens a Managed Attachment only when it belongs to [noteId]. */
+    fun openManagedAttachment(noteId: NoteId, id: AttachmentId): InputStream? =
+        openManagedAttachment(id)
+
+    /** Returns the stored MIME type of [id] when it belongs to [noteId], or null when absent. */
+    fun managedAttachmentMediaType(noteId: NoteId, id: AttachmentId): String? = null
+
     suspend fun toggleFavorite(id: NoteId)
 
     suspend fun togglePin(id: NoteId) { throw UnsupportedOperationException("Pinning is unavailable") }

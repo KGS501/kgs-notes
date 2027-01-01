@@ -101,9 +101,12 @@ class DefaultMarkdownEditor : MarkdownEditor {
     ): MarkdownEdit {
         val normalized = selection.normalized(markdown.length)
         val readableLabel = attachment.displayName
+            .replace("\r", "")
+            .replace("\n", "")
             .replace("\\", "\\\\")
             .replace("[", "\\[")
             .replace("]", "\\]")
+        val destination = formatDestination(attachment.target)
         val marker = if (attachment.inlineImage) "!" else ""
         val before = markdown.substring(0, normalized.start)
         val after = markdown.substring(normalized.end)
@@ -119,8 +122,40 @@ class DefaultMarkdownEditor : MarkdownEditor {
         }
         return markdown.insert(
             normalized,
-            "$blockPrefix$marker[$readableLabel](${attachment.target})$blockSuffix",
+            "$blockPrefix$marker[$readableLabel]($destination)$blockSuffix",
         )
+    }
+
+    private fun hasBalancedParentheses(value: String): Boolean {
+        var depth = 0
+        for (ch in value) {
+            if (ch == '(') depth += 1
+            else if (ch == ')' && --depth < 0) return false
+        }
+        return depth == 0
+    }
+
+    private fun formatDestination(target: String): String {
+        if (target.isEmpty()) return "<>"
+        val needsAngleBrackets = target.any { ch ->
+            ch.isWhitespace() || ch.code <= 0x1F || ch.code == 0x7F || ch == '<' || ch == '>'
+        } || !hasBalancedParentheses(target)
+        if (needsAngleBrackets) {
+            val escaped = buildString(target.length) {
+                for (ch in target) {
+                    when (ch) {
+                        '\\' -> append("\\\\")
+                        '<' -> append("\\<")
+                        '>' -> append("\\>")
+                        '\r' -> append("%0D")
+                        '\n' -> append("%0A")
+                        else -> append(ch)
+                    }
+                }
+            }
+            return "<$escaped>"
+        }
+        return target.replace("\\", "\\\\")
     }
 
     private fun MarkdownSelection.normalized(length: Int): MarkdownSelection {

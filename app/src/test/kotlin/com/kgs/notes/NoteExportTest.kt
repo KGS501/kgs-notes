@@ -54,6 +54,41 @@ class NoteExportTest {
         assertEquals(listOf("etc/passwd", null, null, null), layout.attachmentPaths)
     }
 
+    @Test
+    fun attachmentCollidingWithNotePathFailsExport() {
+        val result = runCatching {
+            writeNoteArchive(
+                ByteArrayOutputStream(),
+                note.copy(category = ""),
+                listOf(
+                    ExportedAttachment("a1", "Forest_ day 1.md", "text/markdown", "Forest_ day 1.md") {
+                        ByteArrayInputStream(byteArrayOf(1, 2))
+                    },
+                ),
+            )
+        }
+        assertTrue(result.exceptionOrNull() is IncompleteExportException)
+    }
+
+    @Test
+    fun duplicateAttachmentPathsFailExport() {
+        val result = runCatching {
+            writeNoteArchive(
+                ByteArrayOutputStream(),
+                note,
+                listOf(
+                    ExportedAttachment("a1", "Pine.png", "image/png", "../../.kgs-notes-attachments/n1/a1.png") {
+                        ByteArrayInputStream(byteArrayOf(1, 2))
+                    },
+                    ExportedAttachment("a2", "Pine.png", "image/png", "../../.kgs-notes-attachments/n1/./a1.png") {
+                        ByteArrayInputStream(byteArrayOf(3, 4))
+                    },
+                ),
+            )
+        }
+        assertTrue(result.exceptionOrNull() is IncompleteExportException)
+    }
+
     private fun unzip(bytes: ByteArray): Map<String, ByteArray> {
         val result = linkedMapOf<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->

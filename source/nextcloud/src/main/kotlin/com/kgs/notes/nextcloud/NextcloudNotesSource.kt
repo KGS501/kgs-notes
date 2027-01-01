@@ -2,12 +2,13 @@ package com.kgs.notes.nextcloud
 
 import com.kgs.notes.engine.Source
 import com.kgs.notes.engine.SourceCapabilities
+import com.kgs.notes.engine.SourceConflictException
 import com.kgs.notes.engine.SourceDescriptor
 import com.kgs.notes.engine.SourceId
-import com.kgs.notes.engine.SourceConflictException
 import com.kgs.notes.engine.SourceNote
 import com.kgs.notes.engine.SourceNoteDraft
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,10 +34,21 @@ data class RemoteNote(
     val contentUnavailable: Boolean = false,
 )
 
+sealed interface NotesListing {
+    data class Snapshot(
+        val notes: List<RemoteNote>,
+        val etag: String? = null,
+    ) : NotesListing
+
+    data object NotModified : NotesListing
+}
+
 interface NextcloudNotesApi {
     suspend fun capabilities(): NotesCapabilities
 
     suspend fun notes(): List<RemoteNote>
+
+    suspend fun notes(ifNoneMatch: String?): NotesListing = NotesListing.Snapshot(notes())
 
     suspend fun note(id: Long): RemoteNote
 
@@ -72,6 +84,7 @@ class NextcloudNotesSource(
     sourceName: String,
     private val api: NextcloudNotesApi,
     sourceId: SourceId = SourceId("nextcloud"),
+    private val capabilitiesCacheNanos: Long = TimeUnit.MINUTES.toNanos(15),
 ) : Source {
     override val descriptor = SourceDescriptor(
         id = sourceId,
@@ -85,22 +98,48 @@ class NextcloudNotesSource(
         ),
     )
 
+    private val stateLock = Any()
+    private var cachedListingEtag: String? = null
+    private var mutationEpoch: Long = 0L
+    private var verifiedCapabilitiesAtNanos: Long? = null
+
     private val mutableRemoteNotes = MutableStateFlow<List<RemoteNote>>(emptyList())
     val remoteNotes: StateFlow<List<RemoteNote>> = mutableRemoteNotes.asStateFlow()
     private val mutableNotes = MutableStateFlow<List<SourceNote>>(emptyList())
     override val notes: StateFlow<List<SourceNote>> = mutableNotes.asStateFlow()
 
     override suspend fun refresh() {
-        val capabilities = api.capabilities()
-        if (NotesApiVersion(capabilities.apiVersion) < MINIMUM_API_VERSION) {
-            throw UnsupportedNotesApi(
-                actualVersion = capabilities.apiVersion,
-                minimumVersion = MINIMUM_API_VERSION.toString(),
-            )
+        val now = System.nanoTime()
+        val needsCapabilitiesCheck = synchronized(stateLock) {
+            val verifiedAt = verifiedCapabilitiesAtNanos
+            verifiedAt == null || (now - verifiedAt) >= capabilitiesCacheNanos
         }
-        val remote = api.notes()
-        mutableRemoteNotes.value = remote
-        mutableNotes.value = remote.map { it.toSourceNote() }
+        if (needsCapabilitiesCheck) {
+            val capabilities = api.capabilities()
+            if (NotesApiVersion(capabilities.apiVersion) < MINIMUM_API_VERSION) {
+                throw UnsupportedNotesApi(
+                    actualVersion = capabilities.apiVersion,
+                    minimumVersion = MINIMUM_API_VERSION.toString(),
+                )
+            }
+            synchronized(stateLock) {
+                verifiedCapabilitiesAtNanos = System.nanoTime()
+            }
+        }
+        val (etagToSend, startEpoch) = synchronized(stateLock) {
+            cachedListingEtag to mutationEpoch
+        }
+        when (val listing = api.notes(etagToSend)) {
+            NotesListing.NotModified -> return
+            is NotesListing.Snapshot -> {
+                val sourceNotes = listing.notes.map { it.toSourceNote() }
+                synchronized(stateLock) {
+                    mutableRemoteNotes.value = listing.notes
+                    mutableNotes.value = sourceNotes
+                    cachedListingEtag = if (mutationEpoch == startEpoch) listing.etag else null
+                }
+            }
+        }
     }
 
     override suspend fun createNote(note: SourceNoteDraft): SourceNote {
@@ -113,9 +152,15 @@ class NextcloudNotesSource(
                 modifiedAt = note.modifiedAt,
             ),
         )
-        mutableRemoteNotes.value = mutableRemoteNotes.value + created
         val published = created.toSourceNote()
-        mutableNotes.value = mutableNotes.value + published
+        synchronized(stateLock) {
+            mutableRemoteNotes.value = mutableRemoteNotes.value
+                .filterNot { it.id == created.id } + created
+            mutableNotes.value = mutableNotes.value
+                .filterNot { it.remoteId == published.remoteId } + published
+            cachedListingEtag = null
+            mutationEpoch += 1
+        }
         return published
     }
 
@@ -124,8 +169,7 @@ class NextcloudNotesSource(
         expectedRevision: String,
         note: SourceNoteDraft,
     ): SourceNote {
-        val id = remoteId.toLongOrNull()
-            ?: throw IllegalArgumentException("Invalid Nextcloud Note identity")
+        val id = parseRemoteNoteId(remoteId)
         val updated = try {
             api.update(
                 id = id,
@@ -142,17 +186,20 @@ class NextcloudNotesSource(
             if (failure.statusCode == 412) throw SourceConflictException()
             throw failure
         }
-        mutableRemoteNotes.value = mutableRemoteNotes.value
-            .filterNot { it.id == updated.id } + updated
         val published = updated.toSourceNote()
-        mutableNotes.value = mutableNotes.value
-            .filterNot { it.remoteId == published.remoteId } + published
+        synchronized(stateLock) {
+            mutableRemoteNotes.value = mutableRemoteNotes.value
+                .filterNot { it.id == updated.id } + updated
+            mutableNotes.value = mutableNotes.value
+                .filterNot { it.remoteId == published.remoteId } + published
+            cachedListingEtag = null
+            mutationEpoch += 1
+        }
         return published
     }
 
     override suspend fun deleteNote(remoteId: String, expectedRevision: String) {
-        val id = remoteId.toLongOrNull()
-            ?: throw IllegalArgumentException("Invalid Nextcloud Note identity")
+        val id = parseRemoteNoteId(remoteId)
         // An already absent Note (deleted elsewhere, or an accepted DELETE whose response was lost)
         // is the requested outcome. Every other failure stays an unconfirmed deletion.
         val current = try {
@@ -169,17 +216,27 @@ class NextcloudNotesSource(
                 if (failure.statusCode != 404) throw failure
             }
         }
-        mutableRemoteNotes.value = mutableRemoteNotes.value.filterNot { it.id == id }
-        mutableNotes.value = mutableNotes.value.filterNot { it.remoteId == remoteId }
+        val normalizedRemoteId = id.toString()
+        synchronized(stateLock) {
+            mutableRemoteNotes.value = mutableRemoteNotes.value.filterNot { it.id == id }
+            mutableNotes.value = mutableNotes.value.filterNot { it.remoteId == normalizedRemoteId }
+            cachedListingEtag = null
+            mutationEpoch += 1
+        }
     }
 
     override suspend fun updateFavorite(remoteId: String, favorite: Boolean): SourceNote {
-        val id = remoteId.toLongOrNull()
-            ?: throw IllegalArgumentException("Invalid Nextcloud Note identity")
+        val id = parseRemoteNoteId(remoteId)
         val updated = api.updateFavorite(id, favorite)
-        mutableRemoteNotes.value = mutableRemoteNotes.value.filterNot { it.id == updated.id } + updated
         val published = updated.toSourceNote()
-        mutableNotes.value = mutableNotes.value.filterNot { it.remoteId == published.remoteId } + published
+        synchronized(stateLock) {
+            mutableRemoteNotes.value = mutableRemoteNotes.value
+                .filterNot { it.id == updated.id } + updated
+            mutableNotes.value = mutableNotes.value
+                .filterNot { it.remoteId == published.remoteId } + published
+            cachedListingEtag = null
+            mutationEpoch += 1
+        }
         return published
     }
 
@@ -187,6 +244,10 @@ class NextcloudNotesSource(
         require(fileSuffix == ".md" || fileSuffix == ".txt")
         return api.updateSettings(fileSuffix).fileSuffix
     }
+
+    private fun parseRemoteNoteId(remoteId: String): Long =
+        remoteId.toLongOrNull()?.takeIf { it > 0L }
+            ?: throw IllegalArgumentException("Invalid Nextcloud Note identity")
 
     private fun RemoteNote.toSourceNote(): SourceNote = SourceNote(
         remoteId = id.toString(),

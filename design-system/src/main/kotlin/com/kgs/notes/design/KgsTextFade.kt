@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -82,6 +83,8 @@ fun KgsNoteTitleField(
             if (text != latestValue) latestChange(text)
         }
     }
+    val showStartFade by remember(scroll) { derivedStateOf { scroll.value > 0 } }
+    val showEndFade by remember(scroll) { derivedStateOf { scroll.value < scroll.maxValue } }
     BasicTextField(
         state = field,
         readOnly = readOnly,
@@ -94,8 +97,8 @@ fun KgsNoteTitleField(
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) { inner() }
         },
         modifier = modifier.height(height).kgsHorizontalTextFade(
-            start = if (scroll.value > 0) 12.dp else 0.dp,
-            end = if (scroll.value < scroll.maxValue) 24.dp else 0.dp,
+            start = if (showStartFade) 12.dp else 0.dp,
+            end = if (showEndFade) 24.dp else 0.dp,
         ),
     )
 }

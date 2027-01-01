@@ -51,13 +51,91 @@ class EditorWebPolicyTest {
     }
 
     @Test
-    fun `managed attachment requests need a managed id and an inline image extension`() {
-        assertEquals(EditorWebPolicy.AttachmentRequest(id, "image/png"), EditorWebPolicy.attachmentRequest(attachment))
+    fun `managed attachment requests need a strict uuid, note id, and an inline image extension`() {
+        assertEquals(EditorWebPolicy.AttachmentRequest("note", id, "image/png"), EditorWebPolicy.attachmentRequest(attachment))
         assertEquals("image/svg+xml", EditorWebPolicy.attachmentRequest(attachment.replace(".png", ".SVG"))?.declaredType)
         assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(".png", ".html")))
         assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(".png", ".pdf")))
         assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(id, "not-an-id")))
+        assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(id, "-".repeat(36))))
+        assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(id, id.uppercase())))
+        assertNull(EditorWebPolicy.attachmentRequest(attachment.replace(".png", ".evil.png")))
+        assertNull(EditorWebPolicy.attachmentRequest("$attachment/extra.html"))
+        assertNull(EditorWebPolicy.attachmentRequest("$attachment?x=1"))
+        assertNull(EditorWebPolicy.attachmentRequest("https://user@appassets.androidplatform.net/notes/.kgs-notes-attachments/note/$id.png"))
+        assertNull(EditorWebPolicy.attachmentRequest("https://appassets.androidplatform.net/notes/../.kgs-notes-attachments/note/$id.png"))
+        assertNull(EditorWebPolicy.attachmentRequest("https://appassets.androidplatform.net/notes/./.kgs-notes-attachments/note/$id.png"))
+        assertNull(EditorWebPolicy.attachmentRequest("https://appassets.androidplatform.net/notes/%2e%2e/.kgs-notes-attachments/note/$id.png"))
         assertNull(EditorWebPolicy.attachmentRequest(attachment.replace("appassets.androidplatform.net", "example.org")))
+    }
+
+    @Test
+    fun `subresource assets are limited to bundled editor files without sourcemaps`() {
+        val jsAsset = "${EditorWebPolicy.ASSET_ORIGIN}/assets/kgs-editor/assets/index-abc123.js"
+        val cssAsset = "${EditorWebPolicy.ASSET_ORIGIN}/assets/kgs-editor/assets/index-abc123.css"
+        val htmlAsset = EditorWebPolicy.EDITOR_URL
+
+        assertTrue(EditorWebPolicy.allowsSubresourceAsset(jsAsset))
+        assertTrue(EditorWebPolicy.allowsSubresourceAsset(cssAsset))
+        assertTrue(EditorWebPolicy.allowsSubresourceAsset(htmlAsset))
+
+        val jsHeaders = EditorWebPolicy.subresourceAssetHeaders(jsAsset)
+        assertEquals("nosniff", jsHeaders["X-Content-Type-Options"])
+        assertEquals("same-origin", jsHeaders["Cross-Origin-Resource-Policy"])
+        assertEquals("public, max-age=31536000, immutable", jsHeaders["Cache-Control"])
+        assertEquals("public, max-age=31536000, immutable", EditorWebPolicy.subresourceAssetHeaders(cssAsset)["Cache-Control"])
+        assertEquals("no-store", EditorWebPolicy.subresourceAssetHeaders(htmlAsset)["Cache-Control"])
+
+        listOf(
+            "$jsAsset.map",
+            "$jsAsset.MAP",
+            "$jsAsset?v=1",
+            "https://user@${EditorWebPolicy.ASSET_HOST}/assets/kgs-editor/assets/index-abc123.js",
+            "http://${EditorWebPolicy.ASSET_HOST}/assets/kgs-editor/assets/index-abc123.js",
+            "https://example.org/assets/kgs-editor/assets/index-abc123.js",
+            "${EditorWebPolicy.ASSET_ORIGIN}/assets/licenses/editor-tiptap.txt",
+            "${EditorWebPolicy.ASSET_ORIGIN}/assets/kgs-editor/../licenses/editor-tiptap.txt",
+            "${EditorWebPolicy.ASSET_ORIGIN}/assets/kgs-editor/%2e%2e/licenses/editor-tiptap.txt",
+            attachment,
+            "not a url",
+            null,
+        ).forEach { url ->
+            assertFalse("$url", EditorWebPolicy.allowsSubresourceAsset(url))
+        }
+    }
+
+    @Test
+    fun `bridge links allow relative paths and safe external schemes while rejecting unsafe targets`() {
+        assertEquals("../Work/Plan%20A.md", EditorWebPolicy.allowedBridgeLink("  ../Work/Plan%20A.md  "))
+        assertEquals("Other Note.md", EditorWebPolicy.allowedBridgeLink("Other Note.md"))
+        assertEquals("#section", EditorWebPolicy.allowedBridgeLink("#section"))
+        listOf("https://example.org/a?b=1", "http://example.org", "mailto:me@example.org", "tel:+4912345", "sms:+49123", "geo:0,0")
+            .forEach { assertEquals(it, EditorWebPolicy.allowedBridgeLink(it)) }
+        assertEquals("a".repeat(4096), EditorWebPolicy.allowedBridgeLink("a".repeat(4096)))
+
+        listOf(
+            null,
+            "",
+            "   ",
+            "a".repeat(4097),
+            "https://example.org/a\nb",
+            "https://example.org/a\rb",
+            "note\u0000.md",
+            "note\u007f.md",
+            "note\tname.md",
+            "//evil.example/path",
+            "\\\\evil.example\\share",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "content://com.example/secret",
+            "intent://x#Intent;end",
+            "vbscript:msgbox(1)",
+            "${EditorWebPolicy.ASSET_ORIGIN}/assets/kgs-editor/index.html",
+        ).forEach { href ->
+            assertNull("$href", EditorWebPolicy.allowedBridgeLink(href))
+        }
     }
 
     @Test
@@ -86,14 +164,14 @@ class EditorWebPolicyTest {
 
     @Test
     fun `typed attachments keep every byte and refuse unproven content`() {
-        val request = EditorWebPolicy.AttachmentRequest(id, "image/png")
+        val request = EditorWebPolicy.AttachmentRequest("note", id, "image/png")
         val large = png + ByteArray(5000) { it.toByte() }
         val typed = EditorWebPolicy.typedAttachment(request, null, ByteArrayInputStream(large))!!
         assertEquals("image/png", typed.mediaType)
         assertTrue(large.contentEquals(typed.data.readBytes()))
         assertNull(EditorWebPolicy.typedAttachment(request, null, ByteArrayInputStream(svg)))
         assertNull(EditorWebPolicy.typedAttachment(request, null, ByteArrayInputStream("<html>".toByteArray())))
-        val svgRequest = EditorWebPolicy.AttachmentRequest(id, "image/svg+xml")
+        val svgRequest = EditorWebPolicy.AttachmentRequest("note", id, "image/svg+xml")
         assertEquals("image/svg+xml", EditorWebPolicy.typedAttachment(svgRequest, null, ByteArrayInputStream(svg))?.mediaType)
     }
 
@@ -111,9 +189,23 @@ class EditorWebPolicyTest {
     }
 
     @Test
-    fun `editor document header policy matches the bundled meta policy`() {
-        val html = File("src/main/assets/kgs-editor/index.html").readText()
+    fun `editor document header policy matches the bundled meta policy and ships no sourcemaps`() {
+        val assetsRoot = File("src/main/assets/kgs-editor")
+        val html = File(assetsRoot, "index.html").readText()
         val meta = Regex("http-equiv=\"Content-Security-Policy\"\\s+content=\"([^\"]+)\"").find(html)!!.groupValues[1]
         assertEquals(meta, EditorWebPolicy.EDITOR_DOCUMENT_CSP)
+        assertTrue(meta.contains("img-src 'self';"))
+        assertFalse(meta.contains("data:"))
+        assertFalse(meta.contains("blob:"))
+
+        val files = assetsRoot.walkTopDown().filter { it.isFile }.toList()
+        assertTrue("Expected bundled editor assets", files.isNotEmpty())
+        assertTrue(
+            "Shipped Android assets must not contain .map files",
+            files.none { it.name.endsWith(".map", ignoreCase = true) },
+        )
+        files.filter { it.name.endsWith(".js", ignoreCase = true) }.forEach { js ->
+            assertFalse("Shipped JS must not reference sourceMappingURL", js.readText().contains("sourceMappingURL"))
+        }
     }
 }

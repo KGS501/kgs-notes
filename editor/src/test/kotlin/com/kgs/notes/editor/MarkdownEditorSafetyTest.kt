@@ -170,6 +170,45 @@ class MarkdownEditorSafetyTest {
         )
     }
 
+    @Test
+    fun `insertAttachment strips label newlines and safely wraps special target paths`() {
+        val withSpacesAndNewlines = editor.insertAttachment(
+            markdown = "",
+            selection = MarkdownSelection(0, 0),
+            attachment = MarkdownAttachment(
+                displayName = "photo\r\n[2026]\\east.jpg",
+                target = "images/my photo (1).jpg",
+                inlineImage = true,
+            ),
+        )
+        assertEquals(
+            "![photo\\[2026\\]\\\\east.jpg](<images/my photo (1).jpg>)",
+            withSpacesAndNewlines.markdown,
+        )
+
+        val withUnbalancedParens = editor.insertAttachment(
+            markdown = "",
+            selection = MarkdownSelection(0, 0),
+            attachment = MarkdownAttachment(
+                displayName = "report.pdf",
+                target = "files/a(b.pdf",
+                inlineImage = false,
+            ),
+        )
+        assertEquals("[report.pdf](<files/a(b.pdf>)", withUnbalancedParens.markdown)
+
+        val withAngleAndLineEndings = editor.insertAttachment(
+            markdown = "",
+            selection = MarkdownSelection(0, 0),
+            attachment = MarkdownAttachment(
+                displayName = "doc",
+                target = "files/a<b>\\c\r\nd.pdf",
+                inlineImage = false,
+            ),
+        )
+        assertEquals("[doc](<files/a\\<b\\>\\\\c%0D%0Ad.pdf>)", withAngleAndLineEndings.markdown)
+    }
+
     private val lineMarkers = mapOf(
         MarkdownCommand.HEADING_2 to "## ",
         MarkdownCommand.BULLET_LIST to "- ",

@@ -140,26 +140,63 @@ class EditorWebViewSecurityTest {
     }
 
     @Test fun blockedRemoteResourcesReturnAnEmptyResponse() {
-        showRichEditor(allowRemoteResources = false)
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13)
+        val attachmentId = "0123abcd-0123-4567-89ab-0123456789ab"
+        showRichEditor(
+            allowRemoteResources = true,
+            expectedNoteId = "note-a",
+            openManagedAttachment = { id -> if (id == attachmentId) java.io.ByteArrayInputStream(png) else null },
+            managedAttachmentType = { id -> if (id == attachmentId) "image/png" else null },
+        )
         onUi { webView ->
             val client = webView.webViewClient
-            val blocked = client.shouldInterceptRequest(webView, request("https://tracker.invalid/pixel.png"))
-            assertNotNull("Remote requests must be answered locally when remote resources are off", blocked)
-            assertEquals(-1, blocked!!.data.read())
-            val bundled = client.shouldInterceptRequest(webView, request("$AssetOrigin/assets/kgs-editor/index.html"))
+            val blockedRemote = client.shouldInterceptRequest(webView, request("https://tracker.invalid/pixel.png", mainFrame = false))
+            assertNotNull("Remote subresources must be answered locally instead of hitting the network", blockedRemote)
+            assertEquals(-1, blockedRemote!!.data.read())
+
+            val unknownAsset = client.shouldInterceptRequest(webView, request("$AssetOrigin/assets/licenses/gpl-3.0.txt", mainFrame = false))
+            assertNotNull("Non-editor assets must be denied", unknownAsset)
+            assertEquals(-1, unknownAsset!!.data.read())
+
+            val missingSameOrigin = client.shouldInterceptRequest(webView, request("$AssetOrigin/nonexistent.png", mainFrame = false))
+            assertNotNull("Missing same-origin paths must not fall through to network", missingSameOrigin)
+            assertEquals(-1, missingSameOrigin!!.data.read())
+
+            val bundled = client.shouldInterceptRequest(webView, request("$AssetOrigin/assets/kgs-editor/index.html", mainFrame = true))
             assertNotNull(bundled)
             assertTrue(bundled!!.data.use { it.readBytes() }.decodeToString().contains("Content-Security-Policy"))
+
+            val wrongNote = client.shouldInterceptRequest(
+                webView,
+                request("$AssetOrigin/n/.kgs-notes-attachments/note-b/$attachmentId.png", mainFrame = false),
+            )
+            assertNotNull(wrongNote)
+            assertEquals(-1, wrongNote!!.data.read())
+
+            val ownNote = client.shouldInterceptRequest(
+                webView,
+                request("$AssetOrigin/n/.kgs-notes-attachments/note-a/$attachmentId.png", mainFrame = false),
+            )
+            assertNotNull(ownNote)
+            assertEquals("image/png", ownNote!!.mimeType)
+            assertTrue(png.contentEquals(ownNote.data.use { it.readBytes() }))
+
             assertNull(
                 "Unknown attachment identifiers must not be served",
                 client.shouldInterceptRequest(
                     webView,
-                    request("$AssetOrigin/n/.kgs-notes-attachments/v/00000000-0000-0000-0000-000000000000.png"),
+                    request("$AssetOrigin/n/.kgs-notes-attachments/note-a/00000000-0000-0000-0000-000000000000.png", mainFrame = false),
                 )?.data?.read()?.takeIf { it >= 0 },
             )
         }
     }
 
-    private fun showRichEditor(allowRemoteResources: Boolean = true) {
+    private fun showRichEditor(
+        allowRemoteResources: Boolean = true,
+        expectedNoteId: String? = null,
+        openManagedAttachment: (String) -> java.io.InputStream? = { null },
+        managedAttachmentType: (String) -> String? = { null },
+    ) {
         compose.activityRule.scenario.onActivity { activity ->
             activity.setContent {
                 KgsNotesTheme {
@@ -169,6 +206,9 @@ class EditorWebViewSecurityTest {
                         onMarkdownChange = {},
                         onModeChange = {},
                         allowRemoteResources = allowRemoteResources,
+                        expectedNoteId = expectedNoteId,
+                        openManagedAttachment = openManagedAttachment,
+                        managedAttachmentType = managedAttachmentType,
                     )
                 }
             }
@@ -207,9 +247,9 @@ class EditorWebViewSecurityTest {
         return null
     }
 
-    private fun request(url: String): WebResourceRequest = object : WebResourceRequest {
+    private fun request(url: String, mainFrame: Boolean = true): WebResourceRequest = object : WebResourceRequest {
         override fun getUrl(): Uri = Uri.parse(url)
-        override fun isForMainFrame() = true
+        override fun isForMainFrame() = mainFrame
         override fun isRedirect() = false
         override fun hasGesture() = false
         override fun getMethod() = "GET"

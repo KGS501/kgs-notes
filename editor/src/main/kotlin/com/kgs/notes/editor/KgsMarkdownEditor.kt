@@ -17,8 +17,16 @@ import com.kgs.notes.design.rememberKgsDismissSheets
 import android.annotation.SuppressLint
 import android.graphics.Color as AndroidColor
 import android.net.Uri
+import android.os.Message
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -126,6 +134,7 @@ import com.kgs.notes.design.defaultEffectsSpec
 import com.kgs.notes.design.defaultSpatialSpec
 import com.kgs.notes.design.fastEffectsSpec
 import com.kgs.notes.design.fastSpatialSpec
+import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -137,7 +146,6 @@ import org.json.JSONTokener
 import java.io.InputStream
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
@@ -169,23 +177,82 @@ internal data class EditorViewport(
     val width: Float = 0f,
     val height: Float = 0f,
 ) {
-    fun json() = JSONObject().put("sourceOffset", sourceOffset).put("top", top)
-        .put("selectionStart", selectionStart).put("selectionEnd", selectionEnd)
-        .put("scrollY", scrollY).put("width", width).put("height", height)
+    fun json(): JSONObject = JSONObject()
+        .put("sourceOffset", sourceOffset.coerceAtLeast(0))
+        .put("top", top.finiteOrZero().toDouble())
+        .put("selectionStart", selectionStart.coerceAtLeast(0))
+        .put("selectionEnd", selectionEnd.coerceAtLeast(0))
+        .apply {
+            val finiteScrollY = scrollY?.takeIf { it.isFinite() }
+            if (finiteScrollY != null) put("scrollY", finiteScrollY.toDouble()) else put("scrollY", JSONObject.NULL)
+        }
+        .put("width", width.finiteOrZero().toDouble())
+        .put("height", height.finiteOrZero().toDouble())
 
     fun sameScroll(other: EditorViewport) = scrollY != null && other.scrollY != null &&
         kotlin.math.abs(scrollY - other.scrollY) < .5f && width == other.width && height == other.height
 
     companion object {
-        fun from(json: JSONObject) = EditorViewport(json.getInt("sourceOffset"), json.getDouble("top").toFloat(),
-            json.getInt("selectionStart"), json.getInt("selectionEnd"),
-            if (json.has("scrollY") && !json.isNull("scrollY")) json.getDouble("scrollY").toFloat() else null,
-            json.optDouble("width", 0.0).toFloat(), json.optDouble("height", 0.0).toFloat())
+        private fun Float.finiteOrZero(): Float = if (isFinite()) this else 0f
+
+        fun from(json: JSONObject): EditorViewport {
+            val sourceOffset = json.getInt("sourceOffset")
+            val selectionStart = json.getInt("selectionStart")
+            val selectionEnd = json.getInt("selectionEnd")
+            val top = json.getDouble("top").toFloat()
+            val scrollY = if (json.has("scrollY") && !json.isNull("scrollY")) {
+                json.getDouble("scrollY").toFloat()
+            } else {
+                null
+            }
+            val width = json.optDouble("width", 0.0).toFloat()
+            val height = json.optDouble("height", 0.0).toFloat()
+            require(sourceOffset >= 0 && selectionStart >= 0 && selectionEnd >= 0) {
+                "Negative viewport offset"
+            }
+            require(
+                top.isFinite() &&
+                    (scrollY == null || scrollY.isFinite()) &&
+                    width.isFinite() && width >= 0f &&
+                    height.isFinite() && height >= 0f,
+            ) {
+                "Invalid viewport metric"
+            }
+            return EditorViewport(sourceOffset, top, selectionStart, selectionEnd, scrollY, width, height)
+        }
+    }
+}
+
+private class ValueRef<T>(var value: T)
+
+private const val MAX_UNDO_STEPS = 100
+private const val MAX_UNDO_CHARS = 5_000_000
+
+private class BoundedUndoStack {
+    private val entries = ArrayDeque<TextFieldValue>()
+    private var totalChars = 0
+
+    fun push(value: TextFieldValue) {
+        entries.addLast(value)
+        totalChars += value.text.length
+        while (entries.size > 1 && (entries.size > MAX_UNDO_STEPS || totalChars > MAX_UNDO_CHARS)) {
+            totalChars -= entries.removeFirst().text.length
+        }
+    }
+
+    fun pop(): TextFieldValue? = entries.removeLastOrNull()?.also {
+        totalChars -= it.text.length
+    }
+
+    fun clear() {
+        entries.clear()
+        totalChars = 0
     }
 }
 
 @Composable
 @OptIn(ExperimentalLayoutApi::class)
+@Suppress("UNUSED_PARAMETER")
 fun KgsMarkdownEditor(
     markdown: String,
     requestedMode: EditorMode,
@@ -208,6 +275,8 @@ fun KgsMarkdownEditor(
     onOpenLink: (String) -> Unit = {},
     /** Lets an opening transition finish before the WebView and toolbar are built; [richLoadingContent] shows until then. */
     openingTransitionMillis: Long = 0,
+    /** When provided, only Managed Attachments belonging to this Note ID are served by the WebView. */
+    expectedNoteId: String? = null,
 ) {
     val strings = androidx.compose.ui.platform.LocalResources.current
 
@@ -291,7 +360,7 @@ fun KgsMarkdownEditor(
                         managedAttachmentType = managedAttachmentType,
                         modifier = Modifier.fillMaxSize().graphicsLayer { alpha = richOpacity },
                         readOnly = readOnly,
-                        allowRemoteResources = allowRemoteResources,
+                        expectedNoteId = expectedNoteId,
                     )
                     androidx.compose.animation.AnimatedVisibility(!richEditorReady, enter = fadeIn(tween(120)), exit = fadeOut(tween(180))) {
                         Box(Modifier.fillMaxSize().testTag("rich-editor-loading-preview")) {
@@ -461,16 +530,17 @@ private fun SourceMarkdownEditor(
     }
     val latestOnMarkdownChange by rememberUpdatedState(onMarkdownChange)
     val commandOwner = remember { Any() }
-    val undo = remember { ArrayDeque<TextFieldValue>() }
-    val redo = remember { ArrayDeque<TextFieldValue>() }
-    var lastObserved by remember {
-        mutableStateOf(TextFieldValue(markdown, selection = field.selection))
+    val undo = remember { BoundedUndoStack() }
+    val redo = remember { BoundedUndoStack() }
+    val lastObserved = remember {
+        ValueRef(TextFieldValue(markdown, selection = field.selection))
     }
-    var ignoredHistoryText by remember { mutableStateOf<String?>(null) }
+    val lastObservedCharSeq = remember { ValueRef<CharSequence?>(null) }
+    val ignoredHistoryText = remember { ValueRef<String?>(null) }
 
     LaunchedEffect(markdown) {
-        if (markdown != field.text.toString()) {
-            ignoredHistoryText = markdown
+        if (!field.text.contentEquals(markdown)) {
+            ignoredHistoryText.value = markdown
             field.edit {
                 val preservedSelection = TextRange(
                     selection.start.coerceAtMost(markdown.length),
@@ -482,34 +552,39 @@ private fun SourceMarkdownEditor(
         }
     }
     LaunchedEffect(field) {
-        snapshotFlow { TextFieldValue(field.text.toString(), selection = field.selection) }
-            .collect { updated ->
-                if (updated.text != lastObserved.text) {
-                    if (updated.text == ignoredHistoryText) {
-                        ignoredHistoryText = null
+        snapshotFlow { field.text to field.selection }
+            .collect { (text, selection) ->
+                val textUnchanged = text === lastObservedCharSeq.value || text.contentEquals(lastObserved.value.text)
+                lastObservedCharSeq.value = text
+                if (!textUnchanged) {
+                    val updatedText = text.toString()
+                    if (updatedText == ignoredHistoryText.value) {
+                        ignoredHistoryText.value = null
                     } else {
-                        undo.addLast(lastObserved)
+                        undo.push(lastObserved.value)
                         redo.clear()
                     }
-                    latestOnMarkdownChange(updated.text)
+                    lastObserved.value = TextFieldValue(updatedText, selection = selection)
+                    latestOnMarkdownChange(updatedText)
+                } else {
+                    lastObserved.value = lastObserved.value.copy(selection = selection)
                 }
-                lastObserved = updated
             }
     }
     SideEffect {
         commands.connect(commandOwner, reader = { field.text.toString() }, viewportReader = { captureViewport() }) { command ->
             when (command) {
-                MarkdownCommand.UNDO -> undo.removeLastOrNull()?.let { previous ->
-                    redo.addLast(lastObserved)
-                    ignoredHistoryText = previous.text
+                MarkdownCommand.UNDO -> undo.pop()?.let { previous ->
+                    redo.push(lastObserved.value)
+                    ignoredHistoryText.value = previous.text
                     field.edit {
                         replace(0, length, previous.text)
                         selection = previous.selection
                     }
                 }
-                MarkdownCommand.REDO -> redo.removeLastOrNull()?.let { next ->
-                    undo.addLast(lastObserved)
-                    ignoredHistoryText = next.text
+                MarkdownCommand.REDO -> redo.pop()?.let { next ->
+                    undo.push(lastObserved.value)
+                    ignoredHistoryText.value = next.text
                     field.edit {
                         replace(0, length, next.text)
                         selection = next.selection
@@ -521,7 +596,7 @@ private fun SourceMarkdownEditor(
                         selection = MarkdownSelection(field.selection.start, field.selection.end),
                         command = command,
                     )
-                    if (edit.markdown != field.text.toString()) {
+                    if (!field.text.contentEquals(edit.markdown)) {
                         field.edit {
                             replace(0, length, edit.markdown)
                             selection = TextRange(edit.selection.start, edit.selection.end)
@@ -600,40 +675,63 @@ private fun RichMarkdownEditor(
     managedAttachmentType: (String) -> String?,
     modifier: Modifier,
     readOnly: Boolean = false,
-    allowRemoteResources: Boolean = true,
+    expectedNoteId: String? = null,
 ) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
+    val assetLoader = remember(appContext) {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(appContext))
+            .build()
+    }
     val resources = LocalResources.current
     val language = resources.configuration.locales[0].toLanguageTag()
-    val labels = mapOf(
-        "content" to resources.getString(UiR.ui_rich_note_content),
-        "empty" to resources.getString(UiR.ui_start_writing),
-        "sourceTitle" to resources.getString(UiR.ui_preserved_source_edit_in_source_mode),
-        "sourceHint" to resources.getString(UiR.ui_edit_this_fragment_in_source_mode),
-        "NOTE" to resources.getString(UiR.ui_note),
-        "TIP" to resources.getString(UiR.ui_tip),
-        "IMPORTANT" to resources.getString(UiR.ui_important),
-        "WARNING" to resources.getString(UiR.ui_warning),
-        "CAUTION" to resources.getString(UiR.ui_caution),
-        "Comment" to resources.getString(UiR.ui_comment),
-        "Metadata" to resources.getString(UiR.ui_metadata),
-        "Footnote" to resources.getString(UiR.ui_footnote),
-        "Math" to resources.getString(UiR.ui_math),
-        "Directive" to resources.getString(UiR.ui_directive),
-        "Footnote reference" to resources.getString(UiR.ui_footnote_reference),
-    )
+    val labels = remember(resources, language) {
+        mapOf(
+            "content" to resources.getString(UiR.ui_rich_note_content),
+            "empty" to resources.getString(UiR.ui_start_writing),
+            "sourceTitle" to resources.getString(UiR.ui_preserved_source_edit_in_source_mode),
+            "sourceHint" to resources.getString(UiR.ui_edit_this_fragment_in_source_mode),
+            "NOTE" to resources.getString(UiR.ui_note),
+            "TIP" to resources.getString(UiR.ui_tip),
+            "IMPORTANT" to resources.getString(UiR.ui_important),
+            "WARNING" to resources.getString(UiR.ui_warning),
+            "CAUTION" to resources.getString(UiR.ui_caution),
+            "Comment" to resources.getString(UiR.ui_comment),
+            "Metadata" to resources.getString(UiR.ui_metadata),
+            "Footnote" to resources.getString(UiR.ui_footnote),
+            "Math" to resources.getString(UiR.ui_math),
+            "Directive" to resources.getString(UiR.ui_directive),
+            "Footnote reference" to resources.getString(UiR.ui_footnote_reference),
+        )
+    }
     val latestLabels by rememberUpdatedState(labels)
     val latestLanguage by rememberUpdatedState(language)
     val keyboard = LocalSoftwareKeyboardController.current
     // Follows the app's chosen dark mode, which may differ from the system's.
     val darkMode = LocalKgsDarkTheme.current
     val colors = MaterialTheme.colorScheme
-    val themeColors = mapOf(
-        "primary" to colors.primary, "on-primary" to colors.onPrimary,
-        "primary-container" to colors.primaryContainer, "surface" to colors.surface,
-        "on-surface" to colors.onSurface, "surface-variant" to colors.surfaceVariant,
-        "on-surface-variant" to colors.onSurfaceVariant, "outline" to colors.outline,
-    ).mapValues { (_, color) -> "#%06X".format(color.toArgb() and 0xFFFFFF) }
+    val themeColors = remember(
+        colors.primary,
+        colors.onPrimary,
+        colors.primaryContainer,
+        colors.surface,
+        colors.onSurface,
+        colors.surfaceVariant,
+        colors.onSurfaceVariant,
+        colors.outline,
+    ) {
+        mapOf(
+            "primary" to colors.primary,
+            "on-primary" to colors.onPrimary,
+            "primary-container" to colors.primaryContainer,
+            "surface" to colors.surface,
+            "on-surface" to colors.onSurface,
+            "surface-variant" to colors.surfaceVariant,
+            "on-surface-variant" to colors.onSurfaceVariant,
+            "outline" to colors.outline,
+        ).mapValues { (_, color) -> "#%06X".format(color.toArgb() and 0xFFFFFF) }
+    }
     val latestThemeColors by rememberUpdatedState(themeColors)
     val latestMarkdown by rememberUpdatedState(markdown)
     val latestDarkMode by rememberUpdatedState(darkMode)
@@ -649,15 +747,15 @@ private fun RichMarkdownEditor(
     val latestOpenManagedAttachment by rememberUpdatedState(openManagedAttachment)
     val latestManagedAttachmentType by rememberUpdatedState(managedAttachmentType)
     val latestReadOnly by rememberUpdatedState(readOnly)
-    val latestAllowRemoteResources by rememberUpdatedState(allowRemoteResources)
+    val latestExpectedNoteId by rememberUpdatedState(expectedNoteId)
     var rendererGeneration by remember { mutableIntStateOf(0) }
-    var editorMarkdown by remember { mutableStateOf(markdown) }
+    val editorMarkdown = remember { ValueRef(markdown) }
     var connectedWebView by remember(rendererGeneration) { mutableStateOf<WebView?>(null) }
 
     LaunchedEffect(markdown, connectedWebView) {
         val webView = connectedWebView ?: return@LaunchedEffect
-        if (markdown != editorMarkdown) {
-            editorMarkdown = markdown
+        if (markdown != editorMarkdown.value) {
+            editorMarkdown.value = markdown
             webView.loadMarkdown(markdown)
         }
     }
@@ -677,9 +775,6 @@ private fun RichMarkdownEditor(
     key(rendererGeneration) {
         AndroidView(
             factory = {
-                val assetLoader = WebViewAssetLoader.Builder()
-                    .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(context))
-                    .build()
                 WebView(context).apply {
                     // AndroidView gives its view WRAP_CONTENT layout params. A WebView whose
                     // height wraps its content resolves CSS vh units to 0, so the page would
@@ -697,20 +792,81 @@ private fun RichMarkdownEditor(
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = false
+                        databaseEnabled = false
+                        setGeolocationEnabled(false)
+                        mediaPlaybackRequiresUserGesture = true
                         allowFileAccess = false
                         allowContentAccess = false
                         allowFileAccessFromFileURLs = false
                         allowUniversalAccessFromFileURLs = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                        cacheMode = WebSettings.LOAD_NO_CACHE
+                        cacheMode = WebSettings.LOAD_DEFAULT
                         setSupportMultipleWindows(false)
                         javaScriptCanOpenWindowsAutomatically = false
+                    }
+                    val webView = this
+                    CookieManager.getInstance().apply {
+                        setAcceptCookie(false)
+                        setAcceptThirdPartyCookies(webView, false)
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean = true
+
+                        override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsPrompt(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            defaultValue: String?,
+                            result: JsPromptResult?,
+                        ): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onGeolocationPermissionsShowPrompt(
+                            origin: String?,
+                            callback: GeolocationPermissions.Callback?,
+                        ) {
+                            callback?.invoke(origin, false, false)
+                        }
+
+                        override fun onPermissionRequest(request: PermissionRequest?) {
+                            request?.deny()
+                        }
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?,
+                        ): Boolean = false
+                    }
+                    fun retireAndRecover(view: WebView) {
+                        commands.disconnect(view)
+                        if (connectedWebView === view) connectedWebView = null
+                        view.destroyEditor()
+                        if (rendererGeneration < 2) rendererGeneration += 1 else latestOnFallback()
                     }
                     webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(
                             view: WebView,
                             request: WebResourceRequest,
-                        ): WebResourceResponse? {
+                        ): WebResourceResponse {
                             val url = request.url.toString()
                             // Only the fixed editor document may become a page on the bridge origin.
                             if (request.isForMainFrame) {
@@ -720,6 +876,10 @@ private fun RichMarkdownEditor(
                                 return document
                             }
                             EditorWebPolicy.attachmentRequest(url)?.let { attachmentRequest ->
+                                val expected = latestExpectedNoteId
+                                if (expected != null && attachmentRequest.noteId != expected) {
+                                    return deniedResponse()
+                                }
                                 val content = latestOpenManagedAttachment(attachmentRequest.id)
                                     ?: return deniedResponse(404, "Not Found")
                                 val storedType = runCatching { latestManagedAttachmentType(attachmentRequest.id) }.getOrNull()
@@ -728,8 +888,15 @@ private fun RichMarkdownEditor(
                                 return WebResourceResponse(typed.mediaType, null, 200, "OK",
                                     EditorWebPolicy.attachmentHeaders(), typed.data)
                             }
-                            return assetLoader.shouldInterceptRequest(request.url)
-                                ?: if (!latestAllowRemoteResources) WebResourceResponse("text/plain", "UTF-8", java.io.ByteArrayInputStream(byteArrayOf())) else null
+                            if (EditorWebPolicy.allowsSubresourceAsset(url)) {
+                                val asset = assetLoader.shouldInterceptRequest(request.url) ?: return deniedResponse(404, "Not Found")
+                                asset.responseHeaders = (asset.responseHeaders.orEmpty()) + EditorWebPolicy.subresourceAssetHeaders(url)
+                                return asset
+                            }
+                            if (request.url.host == EditorWebPolicy.ASSET_HOST) {
+                                return deniedResponse(404, "Not Found")
+                            }
+                            return deniedResponse(403, "Forbidden")
                         }
 
                         override fun shouldOverrideUrlLoading(
@@ -748,8 +915,7 @@ private fun RichMarkdownEditor(
                             // rebuild it from the Note instead.
                             if (!EditorWebPolicy.allowsTopLevelNavigation(url)) {
                                 view.stopLoading()
-                                view.destroyEditor()
-                                rendererGeneration += 1
+                                retireAndRecover(view)
                             }
                         }
 
@@ -763,8 +929,7 @@ private fun RichMarkdownEditor(
                             view: WebView,
                             detail: RenderProcessGoneDetail,
                         ): Boolean {
-                            view.destroyEditor()
-                            rendererGeneration += 1
+                            retireAndRecover(view)
                             return true
                         }
 
@@ -782,7 +947,8 @@ private fun RichMarkdownEditor(
                             setOf(ASSET_ORIGIN),
                         ) { view, message, sourceOrigin, isMainFrame, _ ->
                             if (!isMainFrame || sourceOrigin != Uri.parse(ASSET_ORIGIN) ||
-                                !EditorWebPolicy.isEditorDocument(view.url)
+                                !EditorWebPolicy.isEditorDocument(view.url) ||
+                                message.type != WebMessageCompat.TYPE_STRING
                             ) {
                                 return@addWebMessageListener
                             }
@@ -802,7 +968,7 @@ private fun RichMarkdownEditor(
                                         ?.let(latestOnViewportChange)
                                 }
                                 "openLink" -> if (connectedWebView === view) {
-                                    payload.optString("href").trim().takeIf { it.isNotEmpty() }?.let(latestOnOpenLink)
+                                    EditorWebPolicy.allowedBridgeLink(payload.opt("href") as? String)?.let(latestOnOpenLink)
                                 }
                                 "viewportRestored" -> if (connectedWebView === view) {
                                     val restored = runCatching { EditorViewport.from(payload.getJSONObject("viewport")) }.getOrNull()
@@ -821,7 +987,7 @@ private fun RichMarkdownEditor(
                                     view.setThemeColors(latestThemeColors)
                                     view.setDarkMode(latestDarkMode)
                                     view.setReadOnly(latestReadOnly)
-                                    editorMarkdown = latestMarkdown
+                                    editorMarkdown.value = latestMarkdown
                                     view.loadMarkdown(latestMarkdown) {
                                         // JavaScript readiness precedes the rendered Note.
                                         // Reveal only a frame containing the loaded Markdown.
@@ -850,7 +1016,7 @@ private fun RichMarkdownEditor(
                                                 view.evaluateJavascript("window.kgsEditor?.markdown()") { encoded ->
                                                     if (continuation.isActive) {
                                                         val text = runCatching { JSONTokener(encoded).nextValue() as? String }.getOrNull()
-                                                        if (text != null) editorMarkdown = text
+                                                        if (text != null) editorMarkdown.value = text
                                                         continuation.resume(text)
                                                     }
                                                 }
@@ -883,8 +1049,8 @@ private fun RichMarkdownEditor(
                                 }
                                 "changed" -> {
                                     if (connectedWebView !== view) return@addWebMessageListener
-                                    val changed = payload.optString("markdown")
-                                    editorMarkdown = changed
+                                    val changed = payload.opt("markdown") as? String ?: return@addWebMessageListener
+                                    editorMarkdown.value = changed
                                     if (!latestReadOnly) latestOnMarkdownChange(changed)
                                 }
                                 "formatting" -> if (connectedWebView === view) latestOnActiveCommandsChange(
@@ -1068,11 +1234,12 @@ private fun EditorToolbar(
                         ToolbarIconButton(ToolbarGlyphType.STRIKETHROUGH, strings.getString(UiR.ui_strikethrough), MarkdownCommand.STRIKETHROUGH in activeCommands) { onCommand(MarkdownCommand.STRIKETHROUGH) }
                         ToolbarIconButton(ToolbarGlyphType.HEADING, strings.getString(UiR.ui_heading_level_2), MarkdownCommand.HEADING_2 in activeCommands) { onCommand(MarkdownCommand.HEADING_2) }
                         Box {
-                        val activeList = listOf(
-                            MarkdownCommand.BULLET_LIST,
-                            MarkdownCommand.TASK_LIST,
-                            MarkdownCommand.NUMBERED_LIST,
-                        ).firstOrNull { it in activeCommands }
+                        val activeList = when {
+                            MarkdownCommand.BULLET_LIST in activeCommands -> MarkdownCommand.BULLET_LIST
+                            MarkdownCommand.TASK_LIST in activeCommands -> MarkdownCommand.TASK_LIST
+                            MarkdownCommand.NUMBERED_LIST in activeCommands -> MarkdownCommand.NUMBERED_LIST
+                            else -> null
+                        }
                         ToolbarButton(
                             description = strings.getString(UiR.ui_lists),
                             selected = listMenuOpen || activeList != null,
@@ -1202,12 +1369,10 @@ private enum class ToolbarGlyphType {
 
 @Composable
 private fun ToolbarGlyph(type: ToolbarGlyphType, color: Color) {
-    if (type in setOf(
-            ToolbarGlyphType.RICH,
-            ToolbarGlyphType.SOURCE,
-            ToolbarGlyphType.LIST,
-            ToolbarGlyphType.CODE,
-        )
+    if (type == ToolbarGlyphType.RICH ||
+        type == ToolbarGlyphType.SOURCE ||
+        type == ToolbarGlyphType.LIST ||
+        type == ToolbarGlyphType.CODE
     ) {
         Canvas(Modifier.size(22.dp)) {
             val stroke = size.minDimension * .09f
@@ -1238,7 +1403,6 @@ private fun ToolbarGlyph(type: ToolbarGlyphType, color: Color) {
                     roundedLine(Offset(size.width * .60f, size.height * .27f), Offset(size.width * .82f, size.height * .50f))
                     roundedLine(Offset(size.width * .82f, size.height * .50f), Offset(size.width * .60f, size.height * .73f))
                 }
-                else -> Unit
             }
         }
         return
@@ -1270,30 +1434,44 @@ private fun ToolbarGlyph(type: ToolbarGlyphType, color: Color) {
 }
 
 
+private fun jsQuote(value: String): String = JSONObject.quote(value)
+    .replace("\u2028", "\\u2028")
+    .replace("\u2029", "\\u2029")
+
+private fun jsJson(json: JSONObject): String = json.toString()
+    .replace("\u2028", "\\u2028")
+    .replace("\u2029", "\\u2029")
+
 private fun WebView.loadMarkdown(markdown: String, onLoaded: (() -> Unit)? = null) {
     evaluateJavascript(
-        "window.kgsEditor?.load(${JSONObject.quote(markdown)})",
+        "window.kgsEditor?.load(${jsQuote(markdown)})",
     ) { onLoaded?.invoke() }
 }
 
 private fun WebView.setEditorLabels(labels: Map<String, String>, language: String) {
-    evaluateJavascript("window.kgsEditor?.setLabels(${JSONObject(labels)}, ${JSONObject.quote(language)})", null)
+    evaluateJavascript("window.kgsEditor?.setLabels(${jsJson(JSONObject(labels))}, ${jsQuote(language)})", null)
 }
 
 private fun WebView.setThemeColors(colors: Map<String, String>) {
-    val properties = JSONObject(colors).toString()
-    evaluateJavascript(
-        "Object.entries($properties).forEach(([name, value]) => document.documentElement.style.setProperty('--kgs-' + name, value))",
-        null,
-    )
+    evaluateJavascript("window.kgsEditor?.setThemeColors(${jsJson(JSONObject(colors))})", null)
 }
 
 // Asynchronous JavaScript callbacks can arrive after the editor left composition or its renderer died.
 // WebView.postVisualStateCallback throws on a destroyed WebView, so such late callbacks are dropped.
 private val destroyedEditorWebViews: MutableSet<WebView> = Collections.newSetFromMap(WeakHashMap())
 
+private val disposedWebViewClient = object : WebViewClient() {
+    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean = true
+}
+
 private fun WebView.destroyEditor() {
-    destroyedEditorWebViews += this
+    if (!destroyedEditorWebViews.add(this)) return
+    runCatching { stopLoading() }
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        runCatching { WebViewCompat.removeWebMessageListener(this, BRIDGE_NAME) }
+    }
+    webChromeClient = null
+    webViewClient = disposedWebViewClient
     destroy()
 }
 
@@ -1313,13 +1491,7 @@ private fun WebView.setReadOnly(readOnly: Boolean, force: Boolean = false, onApp
         return
     }
     tag = readOnly
-    // The pinned Tiptap Editor attaches itself to its root DOM element. Avoid
-    // rebuilding the renderer or replacing rich text with a source-only preview.
-    evaluateJavascript(
-        "document.querySelector('.rich-editor')?.editor?.setEditable(${!readOnly}, false);" +
-            "document.querySelectorAll('.rich-editor img, .rich-editor input').forEach(el => el.style.pointerEvents = ${JSONObject.quote(if (readOnly) "none" else "")})",
-        { onApplied?.invoke() },
-    )
+    evaluateJavascript("window.kgsEditor?.setReadOnly($readOnly)") { onApplied?.invoke() }
 }
 
 private fun markdownCommandForBridgeName(name: String): MarkdownCommand? = when (name) {
@@ -1355,7 +1527,7 @@ private fun WebView.runCommand(
         MarkdownCommand.UNDO -> "undo"
         MarkdownCommand.REDO -> "redo"
     }
-    evaluateJavascript("window.kgsEditor?.run(${JSONObject.quote(name)})", null)
+    evaluateJavascript("window.kgsEditor?.run(${jsQuote(name)})", null)
 }
 
 private const val ASSET_ORIGIN = EditorWebPolicy.ASSET_ORIGIN

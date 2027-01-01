@@ -2,8 +2,11 @@ package com.kgs.notes
 
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+
+private val SafeExportNameRegex = Regex("[\\\\/:*?\"<>|\\p{Cntrl}]")
 
 /** What a person is asked to save; a Note with managed attachments becomes a portable archive. */
 data class NoteExportFile(val fileName: String, val mimeType: String, val archive: Boolean)
@@ -37,7 +40,7 @@ internal fun noteExportFile(title: String, hasAttachments: Boolean): NoteExportF
 }
 
 internal fun safeExportName(title: String): String {
-    val cleaned = title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.')
+    val cleaned = title.replace(SafeExportNameRegex, "_").trim().trim('.')
     val points = cleaned.codePoints().toArray()
     val bounded = if (points.size <= 80) cleaned else String(points, 0, 80).trim()
     return bounded.ifBlank { "Note" }
@@ -51,18 +54,26 @@ internal fun writeNoteMarkdown(output: OutputStream, note: ExportedNote) {
 
 /**
  * Writes the canonical Markdown and every managed attachment so each relative target
- * still resolves inside the archive. Missing attachment bytes fail the export instead of
- * silently producing a partial copy.
+ * still resolves inside the archive. Missing attachment bytes or colliding archive paths
+ * fail the export instead of silently producing a partial or ambiguous copy.
  */
 internal fun writeNoteArchive(output: OutputStream, note: ExportedNote, attachments: List<ExportedAttachment>) {
     val layout = noteArchiveLayout(note, attachments.map(ExportedAttachment::target))
+    val seenPaths = hashSetOf(layout.notePath, ExportManifestName)
+    val resolvedPaths = attachments.mapIndexed { index, attachment ->
+        val path = layout.attachmentPaths[index]
+            ?: throw IncompleteExportException("Attachment ${attachment.id} has no portable location")
+        if (!seenPaths.add(path)) {
+            throw IncompleteExportException("Attachment ${attachment.id} collides with archive entry $path")
+        }
+        path
+    }
     val zip = ZipOutputStream(output)
     zip.putNextEntry(ZipEntry(layout.notePath))
     zip.write(note.markdown.toByteArray(Charsets.UTF_8))
     zip.closeEntry()
     attachments.forEachIndexed { index, attachment ->
-        val path = layout.attachmentPaths[index]
-            ?: throw IncompleteExportException("Attachment ${attachment.id} has no portable location")
+        val path = resolvedPaths[index]
         val content = attachment.open() ?: throw IncompleteExportException("Attachment ${attachment.id} is missing")
         zip.putNextEntry(ZipEntry(path))
         content.use { it.copyTo(zip) }
@@ -131,7 +142,7 @@ private fun json(value: String): String = buildString {
             char == '\n' -> append("\\n")
             char == '\r' -> append("\\r")
             char == '\t' -> append("\\t")
-            char < ' ' -> append("\\u%04x".format(char.code))
+            char < ' ' -> append("\\u%04x".format(Locale.ROOT, char.code))
             else -> append(char)
         }
     }
